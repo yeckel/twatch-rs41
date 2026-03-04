@@ -99,6 +99,14 @@ struct SondeState {
     float    descentRate   = 0.0f;// m/s positive = descending
 } sonde;
 
+// Derive sonde fix directly from coordinates — avoids flag staleness issues
+static bool sondeHasValidPos() {
+    return sonde.active && sonde.lastFrame > 0 &&
+           (millis() - sonde.lastFrame < 120000) &&
+           (fabsf((float)sonde.lat) > 0.001f || fabsf((float)sonde.lon) > 0.001f) &&
+           sonde.alt > -1000.0f && sonde.alt < 50000.0f;
+}
+
 // ─── Persistent storage (NVS) ────────────────────────────────────────────────
 static Preferences prefs;
 
@@ -431,7 +439,7 @@ static void updateSondeSection() {
     tft->setCursor(4, y0);
     tft->print(buf);
 
-    if (!sonde.hasFix) {
+    if (!sondeHasValidPos()) {
         tft->setTextColor(C_LABEL, C_BG);
         tft->setCursor(4, y0 + 16);
         tft->print("No sonde decoded yet");
@@ -541,7 +549,8 @@ static int parseBlock(const uint8_t *buf, int offset, int totalLen) {
             }
             break;
         case RS41_BLOCK_GPS:
-            // ECEF x,y,z as int32 × 0.01 m, then velocity (int16 × 0.01 m/s), then sats at [18]
+            // ECEF x,y,z as int32 × 0.01 m, then velocity (int16 × 0.01 m/s),
+            // byte 18 = sAcc, byte 19 = numSats
             if (blockLen >= 21) {
                 auto rd32 = [&](int off) -> int32_t {
                     return (int32_t)data[off]       | ((int32_t)data[off+1] << 8) |
@@ -549,13 +558,19 @@ static int parseBlock(const uint8_t *buf, int offset, int totalLen) {
                 };
                 float lat, lon, alt;
                 ecefToLLA(rd32(0) * 0.01, rd32(4) * 0.01, rd32(8) * 0.01, &lat, &lon, &alt);
-                sonde.lat  = lat;
-                sonde.lon  = lon;
-                sonde.alt  = alt;
-                sonde.sats = data[18];
-                sonde.hasFix = (sonde.alt > -1000.0f && sonde.sats > 0);
+                sonde.sats = data[19];
+                // Only update position if this frame has valid coords;
+                // keep last good position when sonde GPS is intermittent
+                bool thisFrameValid = (alt > -1000.0f && alt < 50000.0f &&
+                                       (fabsf(lat) > 0.001f || fabsf(lon) > 0.001f));
+                if (thisFrameValid) {
+                    sonde.lat  = lat;
+                    sonde.lon  = lon;
+                    sonde.alt  = alt;
+                    sonde.hasFix = true;
+                }
                 // Update descent rate ring buffer
-                if (sonde.hasFix) {
+                if (thisFrameValid) {
                     uint8_t i = sonde.drIdx;
                     sonde.altBuf[i]  = alt;
                     sonde.timeBuf[i] = millis();
@@ -1434,10 +1449,12 @@ static void drawSondeScreen(bool full) {
 
     tft->drawFastHLine(0, 13, 240, C_BORDER);
 
-    if (!sonde.hasFix) {
-        // No data yet
-        if (full) {
-            clearRect(0, 15, 240, 93);
+    static bool sondeHadFix = false;
+    bool validPos = sondeHasValidPos();
+
+    if (!validPos) {
+        if (full || sondeHadFix) {
+            clearRect(0, 15, 240, 225);
             tft->setTextFont(2);
             tft->setTextColor(C_LABEL, C_BG);
             tft->setCursor(4, 22);
@@ -1455,7 +1472,14 @@ static void drawSondeScreen(bool full) {
             tft->setCursor(120 - nw/2, 170);
             tft->print("No fix");
         }
+        sondeHadFix = false;
         return;
+    }
+
+    // Clear stale "Waiting..." text when fix first acquired
+    if (!sondeHadFix || full) {
+        clearRect(0, 15, 240, 225);
+        sondeHadFix = true;
     }
 
     // ── Data rows (font 1 = 8px line height → 11px with gap) ─────────────────
@@ -1558,12 +1582,25 @@ static void drawLandingScreen(bool full) {
     tft->print(buf);
     tft->fillRect(tft->getCursorX(), 3, 240 - tft->getCursorX(), 16, C_BG);
 
-    if (!sonde.hasFix) {
-        tft->setTextFont(2);
-        tft->setTextColor(C_GPS_NO, C_BG);
-        tft->setCursor(20, 110);
-        tft->print(sonde.active ? "Waiting for sonde GPS fix..." : "Start RX on screen 1");
+    static bool landingHadFix = false;
+    bool validPos = sondeHasValidPos();
+
+    if (!validPos) {
+        if (full || landingHadFix) {
+            clearRect(0, 22, 240, 218);
+            tft->setTextFont(2);
+            tft->setTextColor(C_GPS_NO, C_BG);
+            tft->setCursor(20, 110);
+            tft->print(sonde.active ? "Waiting for sonde GPS fix..." : "Start RX on screen 1");
+        }
+        landingHadFix = false;
         return;
+    }
+
+    // Clear stale "Waiting..." text when fix first acquired
+    if (!landingHadFix || full) {
+        clearRect(0, 22, 240, 218);
+        landingHadFix = true;
     }
 
     // ── Distance (huge font 7 = 7-segment style, digits+dot only) ────────────
@@ -1951,21 +1988,13 @@ void loop() {
     // ── Screen 2 sonde data refresh ───────────────────────────────────────────
     if (currentScreen == 2 && (now - lastSondeDraw >= 2000)) {
         lastSondeDraw = now;
-        // Stale fix check
-        if (sonde.hasFix && (now - sonde.lastFrame > 120000)) sonde.hasFix = false;
         drawSondeScreen(false);
     }
 
     // ── Screen 3 landing predictor refresh ────────────────────────────────────
     if (currentScreen == 3 && (now - lastSondeDraw >= 2000)) {
         lastSondeDraw = now;
-        if (sonde.hasFix && (now - sonde.lastFrame > 120000)) sonde.hasFix = false;
         drawLandingScreen(false);
-    }
-
-    // ── Stale sonde fix on screen 0 ───────────────────────────────────────────
-    if (currentScreen == 0 && sonde.hasFix && (now - sonde.lastFrame > 120000)) {
-        sonde.hasFix = false;
     }
 
     // ── Periodic serial status dump (every 60 seconds) ───────────────────────
