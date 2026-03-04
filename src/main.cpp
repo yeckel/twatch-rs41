@@ -880,6 +880,7 @@ static void handleSerialCommand(const String &cmd) {
         Serial.println("Commands:");
         Serial.println("  status / s          - print full status");
         Serial.println("  gpsreset            - cold-restart GPS");
+        Serial.println("  gpsraw [sec]        - dump raw NMEA from GPS for N seconds (default 30)");
         Serial.println("  time HH:MM:SS       - set RTC time");
         Serial.println("  date YYYY-MM-DD     - set RTC date");
         Serial.println("  reboot              - restart ESP32");
@@ -894,6 +895,56 @@ static void handleSerialCommand(const String &cmd) {
         Serial.println("    e.g.  raw rf set_freq 403000000");
         Serial.println("    e.g.  raw rf rssi      (300 ms peak RSSI)");
         Serial.println("    e.g.  raw rf rawmode   (continuous RX + RSSI snapshot)");
+    } else if (cmd.startsWith("gpsraw")) {
+        if (!gpsSerial) { Serial.println("[GPSRAW] gpsSerial not init"); return; }
+        int sec = 30;
+        if (cmd.length() > 7) sec = cmd.substring(7).toInt();
+        if (sec < 1 || sec > 300) sec = 30;
+
+        Serial.printf("[GPSRAW] Dumping raw NMEA for %d seconds. Watch for $GP/$GN sentences.\n", sec);
+        Serial.println("[GPSRAW] No output = GPS chip not responding or no signal.");
+
+        // Switch GPS to raw NMEA uplink mode
+        while (gpsSerial->available()) gpsSerial->read();
+        gpsSerial->println("gps set_mode off");    delay(300);
+        while (gpsSerial->available()) gpsSerial->read();
+        gpsSerial->println("gps set_format_uplink raw");  delay(300);
+        while (gpsSerial->available()) gpsSerial->read();
+        gpsSerial->println("gps set_mode auto");   delay(300);
+        while (gpsSerial->available()) gpsSerial->read();
+        gpsSerial->println("gps set_nmea rmc");    delay(300);
+
+        // Stream everything from the S7XG to USB Serial
+        uint32_t endMs = millis() + (uint32_t)sec * 1000;
+        int lineCount = 0;
+        String lineBuf = "";
+        while (millis() < endMs) {
+            while (gpsSerial->available()) {
+                char c = (char)gpsSerial->read();
+                Serial.write(c);
+                if (c == '\n') { lineCount++; lineBuf = ""; }
+                else            lineBuf += c;
+            }
+            // Allow Ctrl-C / "q" escape
+            if (Serial.available()) {
+                char esc = (char)Serial.peek();
+                if (esc == 0x03 || esc == 'q') { Serial.read(); break; }
+                Serial.read();  // discard other input during dump
+            }
+            delay(5);
+        }
+        Serial.printf("\n[GPSRAW] Done. %d lines received.\n", lineCount);
+
+        // Restore normal GPS operation
+        gpsSerial->println("gps set_mode off");   delay(300);
+        while (gpsSerial->available()) gpsSerial->read();
+        s7xg.setLevelShift(true);
+        s7xg.setStart(S7XG_GPS_START_HOT);
+        s7xg.setSatelliteSystem(S7XG_SATELLITE_GPS_GLONASS);
+        s7xg.setPositioningCycle(1000);
+        s7xg.setMode(S7XG_GPS_MODE_MANUAL);
+        lastGpsPoll = millis();
+        Serial.println("[GPSRAW] GPS mode restored.");
     } else if (cmd.startsWith("fskstart")) {
         float mhz = sonde.freqMHz;
         if (cmd.length() > 9) mhz = cmd.substring(9).toFloat();
