@@ -921,7 +921,7 @@ static void handleSerialCommand(const String &cmd) {
 
         Serial.printf("[GPSRAW] Requesting raw NMEA dump for %d seconds from STM32...\n", sec);
         Serial.println("[GPSRAW] Watch for $GP/$GN/$GI NMEA sentences.");
-        Serial.println("[GPSRAW] No sentences = GPS chip not powered, wrong pins, or no 9600 baud data.");
+        Serial.println("[GPSRAW] No sentences = GPS chip not powered or not initialized.");
         Serial.println("[GPSRAW] Press 'q' + Enter or Ctrl-C to abort early.\n");
 
         // Stop FSK if active (avoid corrupted output mix)
@@ -972,7 +972,7 @@ static void handleSerialCommand(const String &cmd) {
         dump_done:
         Serial.printf("\n[GPSRAW] Done. %d NMEA lines received.\n", lineCount);
         if (lineCount == 0)
-            Serial.println("[GPSRAW] Hint: check if GPS level-shift pin (PA8) is correct,");
+            Serial.println("[GPSRAW] Hint: try 'gpsdiag' to check GPS pin states and byte count.");
         else if (lineCount > 0 && lineCount < 5)
             Serial.println("[GPSRAW] Got some data. If no $GPRMC with valid fix, GPS has no satellite lock.");
 

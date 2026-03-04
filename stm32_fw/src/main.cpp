@@ -8,12 +8,15 @@
 //
 // Flash via SWD (ST-LINK): SWDIO=PA13, SWCLK=PA14, NRST=pin4 on S78G PCB.
 //
-// PIN ASSIGNMENTS (verify against your module PCB if something doesn't work):
+// PIN ASSIGNMENTS (verified from LilyGO T-Impulse S78G Factory firmware):
 //   SX1278 via SPI2 : CS=PB12, SCK=PB13, MISO=PB14, MOSI=PB15
 //                     DIO0=PB11 (PayloadReady), RESET=PB10
 //   Host UART→ESP32 : USART1  PA9=TX, PA10=RX  @ 115200 baud
-//   GPS UART→Sony   : LPUART1 PA2=TX, PA3=RX   @ 9600 baud
-//   GPS level-shift : PA8 active-HIGH (try PB0 or PB1 if GPS silent)
+//   GPS UART→Sony   : LPUART1 PC10=TX, PC11=RX @ 115200 baud
+//   GPS power       : PA3 active-HIGH (chip power)
+//   GPS 1.8V domain : PB0 active-HIGH
+//   GPS level-shift : PC6 active-HIGH
+//   GPS reset       : PB2 active-LOW
 // =============================================================================
 
 #include <Arduino.h>
@@ -53,13 +56,16 @@ extern "C" void SystemClock_Config(void) {
 #define SX1278_DIO0     PB11   // PayloadReady interrupt (active HIGH)
 #define SX1278_RESET    PB10
 
-#define GPS_LEVEL_SHIFT PA8    // 3.3 V → 1.8 V level-shifter enable, active HIGH
+#define GPS_LEVEL_SHIFT PC6    // 3.3 V → 1.8 V level-shifter enable, active HIGH
+#define GPS_POWER       PA3    // GPS chip power enable, active HIGH
+#define GPS_1V8_POWER   PB0    // 1.8 V power domain enable, active HIGH
+// GPS_RESET = PB2 (active LOW) — not in acsip_s76s pin map, use HAL GPIO directly
 
 // ─── Serial port objects ──────────────────────────────────────────────────────
 // USART1 (PA9=TX, PA10=RX) is the host UART to ESP32 — confirmed by S76S variant.
-// PA2/PA3 (LPUART1) is the GPS UART to Sony CXD5603GF ("TX_DA"/"RX_DA" labels).
+// PC10/PC11 (LPUART1) is the GPS UART to Sony CXD5603GF inside the S78G SiP.
 HardwareSerial HostSerial(PA10, PA9);   // RX=PA10, TX=PA9  (USART1) → ESP32
-HardwareSerial GpsSerial(PA3,  PA2);    // RX=PA3,  TX=PA2  (LPUART1) → Sony GPS
+HardwareSerial GpsSerial(PC11, PC10);   // RX=PC11, TX=PC10 (LPUART1) → Sony GPS
 
 SPIClass Spi2(SX1278_MOSI, SX1278_MISO, SX1278_SCK);  // SPI2 for SX1278
 
@@ -342,15 +348,58 @@ static void fskPoll() {
 }
 
 // ─── GPS section ─────────────────────────────────────────────────────────────
+
+// Send a @-command to Sony CXD5603GF and wait for "Done" response.
+static bool gpsCmd(const char *cmd) {
+    while (GpsSerial.available()) GpsSerial.read();  // flush
+    GpsSerial.println(cmd);
+    GpsSerial.flush();
+    uint32_t t0 = millis();
+    String resp;
+    while (millis() - t0 < 1000) {
+        while (GpsSerial.available()) {
+            char c = (char)GpsSerial.read();
+            resp += c;
+            if (resp.indexOf("Done") >= 0) return true;
+        }
+    }
+    return false;
+}
+
 static void initGPS() {
-    // Enable 1.8 V level-shift for Sony CXD5603GF
+    // 1. Enable 1.8 V power domain and GPS chip power
+    pinMode(GPS_1V8_POWER, OUTPUT);
+    digitalWrite(GPS_1V8_POWER, HIGH);
+    pinMode(GPS_POWER, OUTPUT);
+    digitalWrite(GPS_POWER, HIGH);
+
+    // 2. Enable level-shifter (3.3 V ↔ 1.8 V)
     pinMode(GPS_LEVEL_SHIFT, OUTPUT);
     digitalWrite(GPS_LEVEL_SHIFT, HIGH);
-    delay(20);   // brief settle; NMEA data arrives ~1 s after power-on anyway
 
-    GpsSerial.begin(9600);
-    // No long delay here — keeps setup() short so loop() starts fast,
-    // which is critical for the Acsip begin() handshake timing.
+    // 3. Reset GPS via PB2 (active LOW) — use HAL GPIO since PB2 not in pin map
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    GPIO_InitTypeDef gpio = {};
+    gpio.Pin   = GPIO_PIN_2;
+    gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull  = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &gpio);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, GPIO_PIN_RESET);  // assert reset
+    delay(200);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, GPIO_PIN_SET);    // release reset
+    delay(500);
+
+    // 4. Open UART at 115200 baud (Sony CXD5603GF default)
+    GpsSerial.begin(115200);
+    delay(100);
+
+    // 5. Send Sony CXD5603GF initialization commands
+    gpsCmd("@GSTP");               // Stop (reset state)
+    gpsCmd("@BSSL 0x2EF");         // NMEA sentence mask: GGA+GLL+GSA+GSV+RMC+VTG+GNS
+    gpsCmd("@GSOP 1 1000 0");      // Operation: cycle mode, 1 s interval
+    gpsCmd("@GNS 0x03");           // Satellite systems: GPS + GLONASS
+    gpsCmd("@GSR");                // Start positioning
 }
 
 static void pollGPS() {
@@ -619,6 +668,8 @@ static void handleCommand(const String &cmd) {
         if (cmd.length() > 12) sec = (uint32_t)cmd.substring(13).toInt();
         if (sec < 1 || sec > 120) sec = 30;
         sendAck("Ok");  // acknowledge before streaming starts
+        delay(50);
+        while (HostSerial.available()) HostSerial.read();  // flush stray bytes (e.g. trailing \n from println)
         uint32_t endMs = millis() + sec * 1000UL;
         while (millis() < endMs) {
             while (GpsSerial.available())
@@ -633,23 +684,17 @@ static void handleCommand(const String &cmd) {
         HostSerial.print("\n\r>> raw_dump_done\n");
 
     } else if (cmd == "gps diag") {
-        // Comprehensive GPS diagnostic: toggle level-shift, try baud rates,
-        // count received bytes from GpsSerial
+        // GPS diagnostic: report pin states, count bytes, try re-init
         char resp[128];
 
-        // 1. Report current level-shift pin state
-        snprintf(resp, sizeof(resp), "GPS_LEVEL_SHIFT pin PA8 = %d",
-                 digitalRead(GPS_LEVEL_SHIFT));
+        snprintf(resp, sizeof(resp), "GPS pins: PWR(PA3)=%d 1V8(PB0)=%d LVL(PC6)=%d RST(PB2)=%d",
+                 digitalRead(GPS_POWER), digitalRead(GPS_1V8_POWER),
+                 digitalRead(GPS_LEVEL_SHIFT),
+                 (int)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_2));
         sendAck(resp);
 
-        // 2. Toggle level-shift off then on (re-power the GPS)
-        digitalWrite(GPS_LEVEL_SHIFT, LOW);
-        delay(100);
-        digitalWrite(GPS_LEVEL_SHIFT, HIGH);
-        delay(500);
-
-        // 3. Try current baud rate (9600) — count bytes over 3 seconds
-        while (GpsSerial.available()) GpsSerial.read();  // flush
+        // Count bytes over 3 seconds on PC10/PC11 @ 115200
+        while (GpsSerial.available()) GpsSerial.read();
         uint32_t t0 = millis();
         int byteCount = 0;
         uint8_t firstBytes[16] = {0};
@@ -660,7 +705,7 @@ static void handleCommand(const String &cmd) {
                 byteCount++;
             }
         }
-        snprintf(resp, sizeof(resp), "9600 baud: %d bytes in 3s. First:", byteCount);
+        snprintf(resp, sizeof(resp), "PC10/PC11 115200: %d bytes in 3s. First:", byteCount);
         HostSerial.print("\n\r>> ");
         HostSerial.print(resp);
         for (int i = 0; i < min(byteCount, 16); i++) {
@@ -669,57 +714,25 @@ static void handleCommand(const String &cmd) {
         }
         HostSerial.print('\n');
 
-        // 4. If no bytes at 9600, try 115200
+        // Try re-init if no bytes
         if (byteCount == 0) {
-            GpsSerial.end();
-            GpsSerial.begin(115200);
-            delay(200);
+            sendAck("Re-init GPS...");
+            initGPS();
             while (GpsSerial.available()) GpsSerial.read();
             t0 = millis();
             byteCount = 0;
-            memset(firstBytes, 0, 16);
             while (millis() - t0 < 3000) {
-                while (GpsSerial.available()) {
-                    uint8_t b = GpsSerial.read();
-                    if (byteCount < 16) firstBytes[byteCount] = b;
-                    byteCount++;
-                }
-            }
-            snprintf(resp, sizeof(resp), "115200 baud: %d bytes in 3s. First:", byteCount);
-            HostSerial.print("\n\r>> ");
-            HostSerial.print(resp);
-            for (int i = 0; i < min(byteCount, 16); i++) {
-                char hx[4]; snprintf(hx, sizeof(hx), " %02X", firstBytes[i]);
-                HostSerial.print(hx);
-            }
-            HostSerial.print('\n');
-
-            // Restore 9600
-            GpsSerial.end();
-            GpsSerial.begin(9600);
-        }
-
-        // 5. Also try PB0 and PB1 as level-shift pins briefly
-        for (int pin : {PB0, PB1}) {
-            pinMode(pin, OUTPUT);
-            digitalWrite(pin, HIGH);
-            delay(500);
-            while (GpsSerial.available()) GpsSerial.read();
-            t0 = millis();
-            byteCount = 0;
-            while (millis() - t0 < 2000) {
                 while (GpsSerial.available()) { GpsSerial.read(); byteCount++; }
             }
-            const char *name = (pin == PB0) ? "PB0" : "PB1";
-            snprintf(resp, sizeof(resp), "Level-shift %s HIGH: %d bytes in 2s", name, byteCount);
+            snprintf(resp, sizeof(resp), "After re-init: %d bytes in 3s", byteCount);
             sendAck(resp);
-            digitalWrite(pin, LOW);
-            pinMode(pin, INPUT);
         }
-
-        // Re-enable PA8
-        digitalWrite(GPS_LEVEL_SHIFT, HIGH);
         sendAck("diag done");
+
+    } else if (cmd == "gps reinit") {
+        // Re-run full GPS initialization sequence
+        initGPS();
+        sendAck("GPS re-initialized");
 
     } else if (cmd.length() > 0) {
         sendAck("Unknown command!");
