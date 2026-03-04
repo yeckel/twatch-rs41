@@ -1,8 +1,22 @@
 # TTGO T-Watch 2019 — RS41 Radiosonde Tracker
 
+**Author:** Libor Tomsik, OK1CHP  
+**License:** GNU General Public License v3.0 (see [LICENSE](LICENSE))  
+**Inspired by:** [rdz_ttgo_sonde](https://github.com/dl9rdz/rdz_ttgo_sonde) by DL9RDZ  
+**AI assistance:** Coded with help from Claude Opus (Anthropic)
+
 Firmware for the **TTGO T-Watch 2019** (ESP32 + touchscreen + Acsip S78G module)
-that displays GPS position, battery status, and tracks **Vaisala RS41 radiosondes**
-by receiving their FSK signal on the S78G's SX1278 radio.
+that receives and decodes **Vaisala RS41 radiosondes**, shows live sonde position,
+bearing, elevation, distance, landing prediction, and your own GPS position — all
+on a compact wristwatch display.
+
+---
+
+## Screenshots
+
+| Home screen | Sonde detail + compass | Landing predictor |
+|:-----------:|:---------------------:|:-----------------:|
+| ![Home](doc/20260304_172243.jpg) | ![Sonde](doc/20260304_172306.jpg) | ![Landing](doc/20260304_183035.jpg) |
 
 ---
 
@@ -42,44 +56,66 @@ my_watch/
 
 ---
 
-## Firmware overview
+## UI — Five screens (cycle with button, long-press for settings)
 
-### ESP32 firmware (`src/main.cpp`)
-
-Already **flashed** to the watch. Features:
-- Live clock (font 7, 48 px), date, weekday — synced from GPS once fixed
-- GPS section: lat/lon, satellite count, fix status
-- **SONDE section**: sonde ID, frequency, bearing, elevation angle, slant distance, altitude, RSSI, temperature — all derived from decoded RS41 frames
-- Battery: voltage, percentage, bar graph, charging indicator
-- **Serial terminal** (115200 baud via USB): type `help` for command list
-
-Key serial commands:
-```
-status            show current GPS / battery state
-fskstart [MHz]    start RS41 FSK receive  (e.g. fskstart 403.0)
-fskstop           stop FSK receive
-gpsreset          cold-start GPS
-bridge            raw serial bridge to S78G (for debugging)
-coldbridge        power-cycle S78G then raw bridge
-reboot            restart ESP32
-```
-
-### STM32 firmware (`stm32_fw/src/main.cpp`)
-
-**Not yet flashed** — needs the programmer (see below).
-
-Replaces the stock Acsip firmware. Features:
-- Backward-compatible Acsip command subset (`sip get_hw_model`, `gps get_data dd`, etc.)  
-  → existing ESP32 GPS polling works unchanged
-- **`rf fsk_start <freq_hz>`** — configure SX1278 for RS41 FSK and start receiving
-- **`rf fsk_stop`** — return to standby
-- When an RS41 frame is received, autonomously sends to ESP32:  
-  `\n\r>> rs41_rx <624 hex chars> <rssi_dBm>\n`
-- Sony CXD5603GF GPS read via USART1, output in Acsip DD format
+| Screen | Content |
+|--------|---------|
+| **0 — Home** | Time (large), GPS coordinates + sat count, sonde overview (bearing, distance, elevation), battery |
+| **1 — FSK Control** | Frequency selector (touch ±MHz buttons), START/STOP RX button, RSSI + sonde ID |
+| **2 — Sonde Detail** | Full sonde data (lat/lon/alt/sats/bearing/elevation/distance/RSSI/temp) + compass rose |
+| **3 — Landing Predictor** | Large distance (km), altitude (m), descent rate (m/s), ETA to landing |
+| **4 — Settings** | Brightness control (long-press button to enter) |
 
 ---
 
-## RS41 radiosonde protocol
+## Firmware overview
+
+### ESP32 firmware (`src/main.cpp`) — **flashed and working**
+
+- Live clock (font 7, 48 px), date, weekday — synced from GPS/NMEA
+- GPS: lat/lon, satellite count, fix status parsed from NMEA
+- RS41 ECEF→LLA decode, RSSI, temperature, descent-rate ring buffer
+- 5-screen touch UI (see above)
+- **NVS persistence**: frequency, last sonde ID + coordinates survive power-off
+- **Bluetooth SPP console** — watch advertises as "T-Watch"; connect any BT serial terminal
+- **Serial console** (115200 baud USB): same commands mirrored to both
+
+### STM32 firmware (`stm32_fw/src/main.cpp`) — **flashed and working**
+
+Replaces the stock Acsip firmware:
+- Backward-compatible Acsip command subset (`sip get_hw_model`, `gps get_data dd`, …)
+- **`rf fsk_start <freq_hz>`** — configures SX1278 for RS41 FSK and starts receiving
+- **`rf fsk_stop`** — return to standby
+- Autonomously sends decoded frames to ESP32: `\n\r>> rs41_rx <624 hex> <rssi_dBm>\n`
+- Sony CXD5603GF GPS via LPUART1 (PC10/PC11), output in Acsip DD format including time
+- Auto GPS re-init watchdog: if no NMEA bytes for 30 s, re-runs `initGPS()`
+
+
+
+## Serial / Bluetooth console commands
+
+Connect via USB at 115200 baud **or** over Bluetooth SPP (device name: **T-Watch**):
+
+```
+help / h / ?        list all commands
+status / s          show GPS, battery, sonde state
+
+fskstart [MHz]      start RS41 FSK receive  (e.g. fskstart 403.0)
+fskstop             stop FSK receive
+txcarrier [MHz]     transmit CW carrier for frequency verification
+
+gpsraw [sec]        dump raw NMEA from GPS for N seconds (default 30)
+gpsdiag             diagnose GPS pins and baud rates
+time HH:MM:SS       set RTC time manually
+date YYYY-MM-DD     set RTC date manually
+
+bridge              raw serial bridge to S7XG
+coldbridge          power-cycle S7XG then raw bridge
+raw <cmd>           send raw command to S7XG (e.g. raw rf rssi)
+reboot              restart ESP32
+```
+
+---
 
 | Parameter | Value |
 |-----------|-------|
@@ -208,13 +244,10 @@ Defined in `platformio.ini` as `GPS_RX` / `GPS_TX` via the TTGO TWatch Library.
 
 ## Known limitations / TODOs
 
-- [ ] **Flash STM32** — the main pending step
-- [ ] GPS level-shift pin not confirmed — may need probing
-- [ ] STM32 UART pin assignments (USART2=host, USART1=GPS) assumed from Zephyr S76S board file — if GPS or command interface doesn't work, try swapping them in `stm32_fw/src/main.cpp`
-- [ ] Satellite count not available with stock Acsip firmware (returns -1); will work after STM32 reflash
-- [ ] Watch altitude not used in elevation calculation (assumed ~sea level) — small error for distant sondes
-- [ ] Touch screen not yet used; could add page-switch touch gesture
-- [ ] RS41 PTU temperature offset calibration not applied (raw sensor value used)
+- [ ] Watch altitude not used in elevation/distance calculation (assumed ~sea level) — small error for distant sondes
+- [ ] RS41 PTU temperature offset calibration not applied (raw sensor value; reported values may be off)
+- [ ] GPS does not produce NMEA data while the ST-LINK programmer is physically connected (hardware limitation of the S78G SiP)
+- [ ] Bearing accuracy depends on watch having its own GPS fix; shows "bearing may be wrong" warning otherwise
 
 ---
 
@@ -232,8 +265,18 @@ Defined in `platformio.ini` as `GPS_RX` / `GPS_TX` via the TTGO TWatch Library.
 
 ---
 
+## License
+
+This project is licensed under the **GNU General Public License v3.0**.  
+See the [LICENSE](LICENSE) file, or https://www.gnu.org/licenses/gpl-3.0.html
+
+Copyright © 2026 Libor Tomsik, OK1CHP
+
+---
+
 ## Useful links
 
+- [rdz_ttgo_sonde](https://github.com/dl9rdz/rdz_ttgo_sonde) — the project that inspired this; full-featured RS41 tracker for TTGO T-Beam/T-Watch
 - [SondeHub Tracker](https://sondehub.org) — live sonde map
 - [Radiosondy.info](https://radiosondy.info) — Central/Eastern Europe sonde database  
 - [rs1729/RS decoder](https://github.com/rs1729/RS) — reference RS41 decoder (C)
