@@ -457,7 +457,7 @@ static void updateSondeSection() {
     sonde.elevation = elev;
     sonde.distKm    = sqrtf(horizKm * horizKm + (sonde.alt / 1000.0f) * (sonde.alt / 1000.0f));
 
-    snprintf(buf, sizeof(buf), "%s %.0f\xB0  Elev %.1f\xB0",
+    snprintf(buf, sizeof(buf), "%s %.0f  Elev %.1f",
              bearingArrow(bear), bear, elev);
     tft->setTextColor(C_ACCENT, C_BG);
     tft->setCursor(4, y0 + 16);
@@ -472,7 +472,7 @@ static void updateSondeSection() {
 
     // Line 4: RSSI + temp (secondary info, grey)
     if (sonde.temp > -998.0f) {
-        snprintf(buf, sizeof(buf), "RSSI:%ddBm  T:%.1f\xB0" "C",
+        snprintf(buf, sizeof(buf), "RSSI:%ddBm  T:%.1fC",
                  sonde.rssi, sonde.temp);
     } else {
         snprintf(buf, sizeof(buf), "RSSI:%ddBm", sonde.rssi);
@@ -1513,12 +1513,12 @@ static void drawSondeScreen(bool full) {
     tft->setTextColor(C_SONDE, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
 
     // Distance + bearing  (WHITE = most important)
-    snprintf(buf, sizeof(buf), "Dist: %.1f km   Brg: %.0f\xB0 %s",
+    snprintf(buf, sizeof(buf), "Dist: %.1f km   Brg: %.0f %s",
              slant, bear, bearingArrow(bear));
     tft->setTextColor(TFT_WHITE, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
 
     // Elevation + RSSI
-    snprintf(buf, sizeof(buf), "Elev: %.1f\xB0   RSSI: %d dBm",
+    snprintf(buf, sizeof(buf), "Elev: %.1f deg   RSSI: %d dBm",
              elev, sonde.rssi);
     tft->setTextColor(C_ACCENT, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
 
@@ -1551,7 +1551,7 @@ static void drawSondeScreen(bool full) {
         // Draw elevation indicator as colored arc segment text
         tft->setTextFont(1);
         tft->setTextColor(C_SONDE, C_BG);
-        snprintf(buf, sizeof(buf), "^%.0f\xB0", elev);
+        snprintf(buf, sizeof(buf), "El:%.0f", elev);
         tft->setCursor(cx + cr + 5, cy2 - 4);
         tft->print(buf);
     }
