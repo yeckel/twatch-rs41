@@ -6,6 +6,7 @@
 #include <LilyGoWatch.h>
 #include <acsip.h>
 #include <math.h>
+#include <Preferences.h>
 
 // ─── Hardware objects ────────────────────────────────────────────────────────
 TTGOClass        *watch     = nullptr;
@@ -68,6 +69,33 @@ struct SondeState {
     uint8_t  drCount       = 0;   // number of valid samples
     float    descentRate   = 0.0f;// m/s positive = descending
 } sonde;
+
+// ─── Persistent storage (NVS) ────────────────────────────────────────────────
+static Preferences prefs;
+
+static void nvsSave() {
+    prefs.begin("watch", false);
+    prefs.putFloat("freq",    sonde.freqMHz);
+    prefs.putString("id",     sonde.id);
+    prefs.putDouble("lat",    sonde.lat);
+    prefs.putDouble("lon",    sonde.lon);
+    prefs.putFloat("alt",     sonde.alt);
+    prefs.end();
+}
+
+static void nvsLoad() {
+    prefs.begin("watch", true);   // read-only
+    sonde.freqMHz = prefs.getFloat("freq",  403.0f);
+    String sid    = prefs.getString("id",   "");
+    strncpy(sonde.id, sid.c_str(), sizeof(sonde.id) - 1);
+    sonde.lat     = prefs.getDouble("lat",  0.0);
+    sonde.lon     = prefs.getDouble("lon",  0.0);
+    sonde.alt     = prefs.getFloat("alt",   0.0f);
+    prefs.end();
+    // Mark as stale fix — has coords but not live this session
+    sonde.hasFix    = (sonde.id[0] != '\0' && sonde.lat != 0.0);
+    sonde.lastFrame = 0;
+}
 
 // ─── Screen management ──────────────────────────────────────────────────────
 // Screen 0 = main (time/GPS/sonde overview/battery)
@@ -314,9 +342,25 @@ static void updateSondeSection() {
 
     if (!sonde.active) {
         tft->setTextFont(2);
-        tft->setTextColor(C_LABEL, C_BG);
-        tft->setCursor(4, y0);
-        tft->print("FSK off  (fskstart <MHz>)");
+        if (sonde.id[0]) {
+            // Show last known sonde data from NVS
+            char buf[48];
+            tft->setTextColor(C_LABEL, C_BG);
+            tft->setCursor(4, y0);
+            snprintf(buf, sizeof(buf), "Last: %s @ %.3f MHz", sonde.id, sonde.freqMHz);
+            tft->print(buf);
+            tft->setTextColor(C_GPS_NO, C_BG);
+            tft->setCursor(4, y0 + 16);
+            snprintf(buf, sizeof(buf), "%.4f%c %.4f%c %.0fm",
+                     sonde.lat >= 0 ? sonde.lat : -sonde.lat, sonde.lat >= 0 ? 'N' : 'S',
+                     sonde.lon >= 0 ? sonde.lon : -sonde.lon, sonde.lon >= 0 ? 'E' : 'W',
+                     sonde.alt);
+            tft->print(buf);
+        } else {
+            tft->setTextColor(C_LABEL, C_BG);
+            tft->setCursor(4, y0);
+            tft->print("FSK off  (fskstart <MHz>)");
+        }
         return;
     }
 
@@ -522,6 +566,7 @@ static void handleRS41Line(const String &line) {
                   sonde.id[0] ? sonde.id : "?",
                   rssi, ok ? "FIX" : "no-fix",
                   sonde.lat, sonde.lon, sonde.alt, sonde.sats, sonde.temp);
+    if (ok) nvsSave();   // persist latest ID, coords, freq
     lastSondeDraw = 0;
 }
 
@@ -851,6 +896,7 @@ static void handleSerialCommand(const String &cmd) {
         char atcmd[32];
         snprintf(atcmd, sizeof(atcmd), "rf fsk_start %.0f", mhz * 1e6f);
         s7xgRaw(atcmd, 3000);
+        nvsSave();   // persist frequency
         Serial.printf("[FSK] Started at %.3f MHz\n", mhz);
         lastSondeDraw = 0;
     } else if (cmd == "fskstop") {
@@ -1002,6 +1048,7 @@ static void handleTouchFreqScreen(int tx, int ty) {
             sonde.freqMHz = roundf((sonde.freqMHz + b.delta) * 1000.0f) / 1000.0f;
             if (sonde.freqMHz < 137.0f) sonde.freqMHz = 137.0f;
             if (sonde.freqMHz > 525.0f) sonde.freqMHz = 525.0f;
+            nvsSave();   // persist new frequency immediately
             drawFreqScreen(false);
             return;
         }
@@ -1399,6 +1446,11 @@ void setup() {
     tft   = watch->tft;
     power = watch->power;
     rtc   = watch->rtc;
+
+    // Load persisted frequency, sonde ID and last coordinates
+    nvsLoad();
+    Serial.printf("[NVS] freq=%.3f MHz  id='%s'  lat=%.4f lon=%.4f alt=%.0fm\n",
+                  sonde.freqMHz, sonde.id, sonde.lat, sonde.lon, sonde.alt);
 
     // Backlight on (128 / 255)
     watch->openBL();
