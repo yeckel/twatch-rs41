@@ -612,6 +612,26 @@ static void handleCommand(const String &cmd) {
                cmd.startsWith("sip ")) {
         sendAck("Ok");   // absorb unsupported commands silently
 
+    } else if (cmd.startsWith("gps raw_dump")) {
+        // Stream raw NMEA bytes from Sony GPS UART directly to host for N seconds.
+        // Usage: "gps raw_dump [seconds]"  (default 30, max 120)
+        uint32_t sec = 30;
+        if (cmd.length() > 12) sec = (uint32_t)cmd.substring(13).toInt();
+        if (sec < 1 || sec > 120) sec = 30;
+        sendAck("Ok");  // acknowledge before streaming starts
+        uint32_t endMs = millis() + sec * 1000UL;
+        while (millis() < endMs) {
+            while (GpsSerial.available())
+                HostSerial.write(GpsSerial.read());
+            // Let host abort by sending any byte
+            if (HostSerial.available()) {
+                HostSerial.read();
+                break;
+            }
+        }
+        // Send a marker so the ESP32 knows dump ended
+        HostSerial.print("\n\r>> raw_dump_done\n");
+
     } else if (cmd.length() > 0) {
         sendAck("Unknown command!");
     }

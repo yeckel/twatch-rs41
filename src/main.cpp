@@ -899,52 +899,72 @@ static void handleSerialCommand(const String &cmd) {
         if (!gpsSerial) { Serial.println("[GPSRAW] gpsSerial not init"); return; }
         int sec = 30;
         if (cmd.length() > 7) sec = cmd.substring(7).toInt();
-        if (sec < 1 || sec > 300) sec = 30;
+        if (sec < 1 || sec > 120) sec = 30;
 
-        Serial.printf("[GPSRAW] Dumping raw NMEA for %d seconds. Watch for $GP/$GN sentences.\n", sec);
-        Serial.println("[GPSRAW] No output = GPS chip not responding or no signal.");
+        Serial.printf("[GPSRAW] Requesting raw NMEA dump for %d seconds from STM32...\n", sec);
+        Serial.println("[GPSRAW] Watch for $GP/$GN/$GI NMEA sentences.");
+        Serial.println("[GPSRAW] No sentences = GPS chip not powered, wrong pins, or no 9600 baud data.");
+        Serial.println("[GPSRAW] Press 'q' + Enter or Ctrl-C to abort early.\n");
 
-        // Switch GPS to raw NMEA uplink mode
+        // Stop FSK if active (avoid corrupted output mix)
+        if (sonde.active) {
+            gpsSerial->println("rf fsk_stop");
+            delay(300);
+        }
         while (gpsSerial->available()) gpsSerial->read();
-        gpsSerial->println("gps set_mode off");    delay(300);
-        while (gpsSerial->available()) gpsSerial->read();
-        gpsSerial->println("gps set_format_uplink raw");  delay(300);
-        while (gpsSerial->available()) gpsSerial->read();
-        gpsSerial->println("gps set_mode auto");   delay(300);
-        while (gpsSerial->available()) gpsSerial->read();
-        gpsSerial->println("gps set_nmea rmc");    delay(300);
 
-        // Stream everything from the S7XG to USB Serial
-        uint32_t endMs = millis() + (uint32_t)sec * 1000;
+        // Ask STM32 to bridge raw GPS bytes to us
+        char dumpCmd[32];
+        snprintf(dumpCmd, sizeof(dumpCmd), "gps raw_dump %d", sec);
+        gpsSerial->println(dumpCmd);
+
+        // Read back: first response is ">> Ok", then raw NMEA bytes,
+        // then ">> raw_dump_done" when finished
+        uint32_t endMs = millis() + ((uint32_t)sec + 5) * 1000;
         int lineCount = 0;
-        String lineBuf = "";
+        bool seenOk   = false;
+        String rxLine = "";
         while (millis() < endMs) {
             while (gpsSerial->available()) {
                 char c = (char)gpsSerial->read();
-                Serial.write(c);
-                if (c == '\n') { lineCount++; lineBuf = ""; }
-                else            lineBuf += c;
+                if (c == '\n') {
+                    rxLine.trim();
+                    if (!seenOk && (rxLine.endsWith("Ok") || rxLine.startsWith("Ok"))) {
+                        seenOk = true;   // swallow the ACK silently
+                    } else if (rxLine.indexOf("raw_dump_done") >= 0) {
+                        goto dump_done;
+                    } else if (rxLine.length() > 0) {
+                        Serial.println(rxLine);
+                        lineCount++;
+                    }
+                    rxLine = "";
+                } else if (c != '\r') {
+                    rxLine += c;
+                }
             }
-            // Allow Ctrl-C / "q" escape
             if (Serial.available()) {
-                char esc = (char)Serial.peek();
-                if (esc == 0x03 || esc == 'q') { Serial.read(); break; }
-                Serial.read();  // discard other input during dump
+                char esc = Serial.read();
+                if (esc == 0x03 || esc == 'q') {
+                    gpsSerial->write('\n');  // poke STM32 to abort
+                    break;
+                }
             }
             delay(5);
         }
-        Serial.printf("\n[GPSRAW] Done. %d lines received.\n", lineCount);
+        dump_done:
+        Serial.printf("\n[GPSRAW] Done. %d NMEA lines received.\n", lineCount);
+        if (lineCount == 0)
+            Serial.println("[GPSRAW] Hint: check if GPS level-shift pin (PA8) is correct,");
+        else if (lineCount > 0 && lineCount < 5)
+            Serial.println("[GPSRAW] Got some data. If no $GPRMC with valid fix, GPS has no satellite lock.");
 
-        // Restore normal GPS operation
-        gpsSerial->println("gps set_mode off");   delay(300);
-        while (gpsSerial->available()) gpsSerial->read();
-        s7xg.setLevelShift(true);
-        s7xg.setStart(S7XG_GPS_START_HOT);
-        s7xg.setSatelliteSystem(S7XG_SATELLITE_GPS_GLONASS);
-        s7xg.setPositioningCycle(1000);
-        s7xg.setMode(S7XG_GPS_MODE_MANUAL);
+        // Restore FSK if it was active
+        if (sonde.active) {
+            char atcmd[32];
+            snprintf(atcmd, sizeof(atcmd), "rf fsk_start %.0f", sonde.freqMHz * 1e6f);
+            s7xgRaw(atcmd, 3000);
+        }
         lastGpsPoll = millis();
-        Serial.println("[GPSRAW] GPS mode restored.");
     } else if (cmd.startsWith("fskstart")) {
         float mhz = sonde.freqMHz;
         if (cmd.length() > 9) mhz = cmd.substring(9).toFloat();
