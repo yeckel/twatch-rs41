@@ -632,6 +632,95 @@ static void handleCommand(const String &cmd) {
         // Send a marker so the ESP32 knows dump ended
         HostSerial.print("\n\r>> raw_dump_done\n");
 
+    } else if (cmd == "gps diag") {
+        // Comprehensive GPS diagnostic: toggle level-shift, try baud rates,
+        // count received bytes from GpsSerial
+        char resp[128];
+
+        // 1. Report current level-shift pin state
+        snprintf(resp, sizeof(resp), "GPS_LEVEL_SHIFT pin PA8 = %d",
+                 digitalRead(GPS_LEVEL_SHIFT));
+        sendAck(resp);
+
+        // 2. Toggle level-shift off then on (re-power the GPS)
+        digitalWrite(GPS_LEVEL_SHIFT, LOW);
+        delay(100);
+        digitalWrite(GPS_LEVEL_SHIFT, HIGH);
+        delay(500);
+
+        // 3. Try current baud rate (9600) — count bytes over 3 seconds
+        while (GpsSerial.available()) GpsSerial.read();  // flush
+        uint32_t t0 = millis();
+        int byteCount = 0;
+        uint8_t firstBytes[16] = {0};
+        while (millis() - t0 < 3000) {
+            while (GpsSerial.available()) {
+                uint8_t b = GpsSerial.read();
+                if (byteCount < 16) firstBytes[byteCount] = b;
+                byteCount++;
+            }
+        }
+        snprintf(resp, sizeof(resp), "9600 baud: %d bytes in 3s. First:", byteCount);
+        HostSerial.print("\n\r>> ");
+        HostSerial.print(resp);
+        for (int i = 0; i < min(byteCount, 16); i++) {
+            char hx[4]; snprintf(hx, sizeof(hx), " %02X", firstBytes[i]);
+            HostSerial.print(hx);
+        }
+        HostSerial.print('\n');
+
+        // 4. If no bytes at 9600, try 115200
+        if (byteCount == 0) {
+            GpsSerial.end();
+            GpsSerial.begin(115200);
+            delay(200);
+            while (GpsSerial.available()) GpsSerial.read();
+            t0 = millis();
+            byteCount = 0;
+            memset(firstBytes, 0, 16);
+            while (millis() - t0 < 3000) {
+                while (GpsSerial.available()) {
+                    uint8_t b = GpsSerial.read();
+                    if (byteCount < 16) firstBytes[byteCount] = b;
+                    byteCount++;
+                }
+            }
+            snprintf(resp, sizeof(resp), "115200 baud: %d bytes in 3s. First:", byteCount);
+            HostSerial.print("\n\r>> ");
+            HostSerial.print(resp);
+            for (int i = 0; i < min(byteCount, 16); i++) {
+                char hx[4]; snprintf(hx, sizeof(hx), " %02X", firstBytes[i]);
+                HostSerial.print(hx);
+            }
+            HostSerial.print('\n');
+
+            // Restore 9600
+            GpsSerial.end();
+            GpsSerial.begin(9600);
+        }
+
+        // 5. Also try PB0 and PB1 as level-shift pins briefly
+        for (int pin : {PB0, PB1}) {
+            pinMode(pin, OUTPUT);
+            digitalWrite(pin, HIGH);
+            delay(500);
+            while (GpsSerial.available()) GpsSerial.read();
+            t0 = millis();
+            byteCount = 0;
+            while (millis() - t0 < 2000) {
+                while (GpsSerial.available()) { GpsSerial.read(); byteCount++; }
+            }
+            const char *name = (pin == PB0) ? "PB0" : "PB1";
+            snprintf(resp, sizeof(resp), "Level-shift %s HIGH: %d bytes in 2s", name, byteCount);
+            sendAck(resp);
+            digitalWrite(pin, LOW);
+            pinMode(pin, INPUT);
+        }
+
+        // Re-enable PA8
+        digitalWrite(GPS_LEVEL_SHIFT, HIGH);
+        sendAck("diag done");
+
     } else if (cmd.length() > 0) {
         sendAck("Unknown command!");
     }

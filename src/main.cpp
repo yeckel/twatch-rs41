@@ -881,6 +881,7 @@ static void handleSerialCommand(const String &cmd) {
         Serial.println("  status / s          - print full status");
         Serial.println("  gpsreset            - cold-restart GPS");
         Serial.println("  gpsraw [sec]        - dump raw NMEA from GPS for N seconds (default 30)");
+        Serial.println("  gpsdiag             - probe GPS: toggle level-shift, try baud rates & pins");
         Serial.println("  time HH:MM:SS       - set RTC time");
         Serial.println("  date YYYY-MM-DD     - set RTC date");
         Serial.println("  reboot              - restart ESP32");
@@ -895,6 +896,23 @@ static void handleSerialCommand(const String &cmd) {
         Serial.println("    e.g.  raw rf set_freq 403000000");
         Serial.println("    e.g.  raw rf rssi      (300 ms peak RSSI)");
         Serial.println("    e.g.  raw rf rawmode   (continuous RX + RSSI snapshot)");
+    } else if (cmd == "gpsdiag") {
+        if (!gpsSerial) { Serial.println("[GPSDIAG] gpsSerial not init"); return; }
+        Serial.println("[GPSDIAG] Sending 'gps diag' to STM32. Takes ~20 seconds...");
+        while (gpsSerial->available()) gpsSerial->read();
+        gpsSerial->println("gps diag");
+        // Stream all output for 25 seconds (diag takes ~18s)
+        uint32_t endMs = millis() + 25000;
+        while (millis() < endMs) {
+            while (gpsSerial->available()) {
+                char c = (char)gpsSerial->read();
+                if (c == '\r') continue;
+                Serial.write(c);
+            }
+            delay(5);
+        }
+        while (gpsSerial->available()) gpsSerial->read();
+        Serial.println("\n[GPSDIAG] Done.");
     } else if (cmd.startsWith("gpsraw")) {
         if (!gpsSerial) { Serial.println("[GPSRAW] gpsSerial not init"); return; }
         int sec = 30;
