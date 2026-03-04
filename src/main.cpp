@@ -73,13 +73,34 @@ struct SondeState {
 // ─── Persistent storage (NVS) ────────────────────────────────────────────────
 static Preferences prefs;
 
+// ─── Screen management ──────────────────────────────────────────────────────
+// Screen 0 = main (time/GPS/sonde overview/battery)
+// Screen 1 = FSK control (freq selector + start/stop)
+// Screen 2 = sonde detail (full data + compass)
+// Screen 3 = landing predictor (big distance, altitude, ETA)
+// Screen 4 = settings (brightness)
+static uint8_t currentScreen = 0;
+static void switchScreen(uint8_t screen);  // forward declaration
+static volatile bool btnPressedFlag = false;
+
+#define AXP202_INT_PIN  35
+void IRAM_ATTR btnISR() { btnPressedFlag = true; }
+
+// ─── Brightness ──────────────────────────────────────────────────────────────
+static uint8_t brightness = 200;   // restored from NVS at boot
+
+static void applyBrightness() {
+    watch->setBrightness(brightness);
+}
+
 static void nvsSave() {
     prefs.begin("watch", false);
-    prefs.putFloat("freq",    sonde.freqMHz);
-    prefs.putString("id",     sonde.id);
-    prefs.putDouble("lat",    sonde.lat);
-    prefs.putDouble("lon",    sonde.lon);
-    prefs.putFloat("alt",     sonde.alt);
+    prefs.putFloat("freq",       sonde.freqMHz);
+    prefs.putString("id",        sonde.id);
+    prefs.putDouble("lat",       sonde.lat);
+    prefs.putDouble("lon",       sonde.lon);
+    prefs.putFloat("alt",        sonde.alt);
+    prefs.putUChar("brightness", brightness);
     prefs.end();
 }
 
@@ -91,22 +112,12 @@ static void nvsLoad() {
     sonde.lat     = prefs.getDouble("lat",  0.0);
     sonde.lon     = prefs.getDouble("lon",  0.0);
     sonde.alt     = prefs.getFloat("alt",   0.0f);
+    brightness    = prefs.getUChar("brightness", 200);
     prefs.end();
     // Mark as stale fix — has coords but not live this session
     sonde.hasFix    = (sonde.id[0] != '\0' && sonde.lat != 0.0);
     sonde.lastFrame = 0;
 }
-
-// ─── Screen management ──────────────────────────────────────────────────────
-// Screen 0 = main (time/GPS/sonde overview/battery)
-// Screen 1 = FSK control (freq selector + start/stop)
-// Screen 2 = sonde detail (full data + compass)
-// Screen 3 = landing predictor (big distance, altitude, ETA)
-static uint8_t currentScreen = 0;
-static volatile bool btnPressedFlag = false;
-
-#define AXP202_INT_PIN  35
-void IRAM_ATTR btnISR() { btnPressedFlag = true; }
 
 // ─── Timing ─────────────────────────────────────────────────────────────────
 uint32_t lastTimeDraw  = 0;
@@ -371,7 +382,8 @@ static void updateSondeSection() {
     snprintf(buf, sizeof(buf), "%.3f MHz  %s",
              sonde.freqMHz,
              sonde.id[0] ? sonde.id : "searching...");
-    tft->setTextColor(sonde.hasFix ? C_SONDE : C_ACCENT, C_BG);
+    // ID in white when found, cyan when searching
+    tft->setTextColor(sonde.id[0] ? TFT_WHITE : C_ACCENT, C_BG);
     tft->setCursor(4, y0);
     tft->print(buf);
 
@@ -395,18 +407,18 @@ static void updateSondeSection() {
 
     snprintf(buf, sizeof(buf), "%s %.0f\xB0  Elev %.1f\xB0",
              bearingArrow(bear), bear, elev);
-    tft->setTextColor(C_SONDE, C_BG);
+    tft->setTextColor(C_ACCENT, C_BG);
     tft->setCursor(4, y0 + 16);
     tft->print(buf);
 
-    // Line 3: distance and altitude
+    // Line 3: distance (WHITE = most important) and altitude
     snprintf(buf, sizeof(buf), "D:%.1fkm  Alt:%.0fm  Sv:%d",
              sonde.distKm, sonde.alt, sonde.sats);
-    tft->setTextColor(C_SONDE, C_BG);
+    tft->setTextColor(TFT_WHITE, C_BG);
     tft->setCursor(4, y0 + 32);
     tft->print(buf);
 
-    // Line 4: RSSI + temp (if available)
+    // Line 4: RSSI + temp (secondary info, grey)
     if (sonde.temp > -998.0f) {
         snprintf(buf, sizeof(buf), "RSSI:%ddBm  T:%.1f\xB0" "C",
                  sonde.rssi, sonde.temp);
@@ -1144,7 +1156,7 @@ static void drawSondeScreen(bool full) {
     }
     tft->setTextFont(1);
     clearRect(0, 0, 178, 13);
-    tft->setTextColor(C_SONDE, 0x0008);
+    tft->setTextColor(TFT_WHITE, 0x0008);
     if (sonde.id[0])
         snprintf(buf, sizeof(buf), "SONDE: %s", sonde.id);
     else if (sonde.active)
@@ -1219,10 +1231,10 @@ static void drawSondeScreen(bool full) {
              sonde.alt, sonde.sats, sonde.freqMHz);
     tft->setTextColor(C_SONDE, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
 
-    // Distance + bearing
+    // Distance + bearing  (WHITE = most important)
     snprintf(buf, sizeof(buf), "Dist: %.1f km   Brg: %.0f\xB0 %s",
              slant, bear, bearingArrow(bear));
-    tft->setTextColor(C_ACCENT, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
+    tft->setTextColor(TFT_WHITE, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
 
     // Elevation + RSSI
     snprintf(buf, sizeof(buf), "Elev: %.1f\xB0   RSSI: %d dBm",
@@ -1410,6 +1422,97 @@ static void drawLandingScreen(bool full) {
     }
 }
 
+// ─── Screen 4: Settings ───────────────────────────────────────────────────────
+// 4 brightness buttons + "Back" button.  Accessible via long crown press.
+struct BrightBtn { int x, y, w, h; uint8_t level; const char *label; };
+static const BrightBtn BRIGHT_BTNS[4] = {
+    {  8, 60, 50, 44,  64, "25%"  },
+    { 66, 60, 50, 44, 128, "50%"  },
+    {124, 60, 50, 44, 192, "75%"  },
+    {182, 60, 50, 44, 255, "MAX"  },
+};
+#define BACK_BTN_X  60
+#define BACK_BTN_Y 180
+#define BACK_BTN_W 120
+#define BACK_BTN_H  44
+
+static void drawSettingsScreen(bool full) {
+    if (full) tft->fillScreen(C_BG);
+
+    // Title
+    tft->setTextFont(4);
+    tft->setTextColor(TFT_WHITE, C_BG);
+    int16_t tw = tft->textWidth("SETTINGS", 4);
+    tft->setCursor((240 - tw) / 2, 10);
+    tft->print("SETTINGS");
+    tft->drawFastHLine(0, 40, 240, C_BORDER);
+
+    // Brightness label
+    tft->setTextFont(2);
+    tft->setTextColor(C_LABEL, C_BG);
+    tft->setCursor(4, 46);
+    tft->print("BRIGHTNESS");
+
+    // 4 level buttons
+    for (auto &b : BRIGHT_BTNS) {
+        bool active = (brightness == b.level);
+        uint32_t fill  = active ? C_ACCENT   : C_BG;
+        uint32_t bord  = active ? TFT_WHITE  : C_BORDER;
+        uint32_t tcol  = active ? TFT_BLACK  : C_LABEL;
+        tft->fillRoundRect(b.x, b.y, b.w, b.h, 6, fill);
+        tft->drawRoundRect(b.x, b.y, b.w, b.h, 6, bord);
+        tft->setTextFont(2);
+        int16_t lw = tft->textWidth(b.label, 2);
+        tft->setTextColor(tcol, fill);
+        tft->setCursor(b.x + (b.w - lw) / 2, b.y + 14);
+        tft->print(b.label);
+    }
+
+    // Current brightness bar (visual indicator below buttons)
+    int barW = (int)(brightness / 255.0f * 220);
+    tft->fillRect(10, 112, 220, 10, C_BORDER);
+    tft->fillRect(10, 112, barW, 10,  C_ACCENT);
+    tft->drawRect(10,  112, 220, 10, C_LABEL);
+
+    char bval[16];
+    snprintf(bval, sizeof(bval), "%d / 255", brightness);
+    tft->setTextFont(1);
+    tft->setTextColor(C_LABEL, C_BG);
+    int16_t vw = tft->textWidth(bval, 1);
+    tft->setCursor((240 - vw) / 2, 128);
+    tft->print(bval);
+    tft->fillRect((240 - vw) / 2 + vw, 128, 240, 8, C_BG);
+
+    // Divider
+    tft->drawFastHLine(0, 145, 240, C_BORDER);
+
+    // Back button
+    tft->fillRoundRect(BACK_BTN_X, BACK_BTN_Y, BACK_BTN_W, BACK_BTN_H, 8, C_BG);
+    tft->drawRoundRect(BACK_BTN_X, BACK_BTN_Y, BACK_BTN_W, BACK_BTN_H, 8, C_LABEL);
+    tft->setTextFont(4);
+    int16_t bw = tft->textWidth("Back", 4);
+    tft->setTextColor(TFT_WHITE, C_BG);
+    tft->setCursor(BACK_BTN_X + (BACK_BTN_W - bw) / 2, BACK_BTN_Y + 9);
+    tft->print("Back");
+}
+
+static void handleTouchSettingsScreen(int tx, int ty) {
+    for (auto &b : BRIGHT_BTNS) {
+        if (tx >= b.x && tx < b.x + b.w && ty >= b.y && ty < b.y + b.h) {
+            brightness = b.level;
+            applyBrightness();
+            nvsSave();
+            drawSettingsScreen(false);
+            Serial.printf("[SETTINGS] Brightness → %d\n", brightness);
+            return;
+        }
+    }
+    if (tx >= BACK_BTN_X && tx < BACK_BTN_X + BACK_BTN_W &&
+        ty >= BACK_BTN_Y && ty < BACK_BTN_Y + BACK_BTN_H) {
+        switchScreen(0);
+    }
+}
+
 // ─── Screen switcher ─────────────────────────────────────────────────────────
 static void switchScreen(uint8_t screen) {
     currentScreen = screen;
@@ -1429,6 +1532,9 @@ static void switchScreen(uint8_t screen) {
             break;
         case 3:
             drawLandingScreen(true);
+            break;
+        case 4:
+            drawSettingsScreen(true);
             break;
     }
     Serial.printf("[UI] Screen %d\n", screen);
@@ -1454,7 +1560,7 @@ void setup() {
 
     // Backlight on (128 / 255)
     watch->openBL();
-    watch->setBrightness(128);
+    applyBrightness();
 
     Serial.println("[HW] Display, power, RTC initialised");
 
@@ -1500,7 +1606,7 @@ void setup() {
     // ── Button (AXP202 PEK) interrupt for screen cycling ─────────────────────
     pinMode(AXP202_INT_PIN, INPUT_PULLUP);
     attachInterrupt(AXP202_INT_PIN, btnISR, FALLING);
-    watch->power->enableIRQ(AXP202_PEK_SHORTPRESS_IRQ, true);
+    watch->power->enableIRQ(AXP202_PEK_SHORTPRESS_IRQ | AXP202_PEK_LONGPRESS_IRQ, true);
     watch->power->clearIRQ();
 
     // ── Touch (already initialised by watch->begin(); just wake it up) ────────
@@ -1518,12 +1624,20 @@ void loop() {
     // ── Unsolicited S7XG data (rs41_rx frames) ──────────────────────────────
     if (sonde.active) pollS7XGUnsolicited();
 
-    // ── Button: cycle screens ────────────────────────────────────────────────
+    // ── Button: short press = cycle screens 0-3; long press = settings ──────
     if (btnPressedFlag) {
         btnPressedFlag = false;
         watch->power->readIRQ();
-        if (watch->power->isPEKShortPressIRQ()) {
-            switchScreen((currentScreen + 1) % 4);
+        if (watch->power->isPEKLongtPressIRQ()) {
+            // Long press: toggle settings screen
+            switchScreen(currentScreen == 4 ? 0 : 4);
+        } else if (watch->power->isPEKShortPressIRQ()) {
+            // Short press: cycle main screens (skip settings)
+            if (currentScreen == 4) {
+                switchScreen(0);
+            } else {
+                switchScreen((currentScreen + 1) % 4);
+            }
         }
         watch->power->clearIRQ();
     }
@@ -1535,6 +1649,7 @@ void loop() {
         watch->getTouch(tx, ty);
         lastTouch = now;
         if (currentScreen == 1) handleTouchFreqScreen((int)tx, (int)ty);
+        if (currentScreen == 4) handleTouchSettingsScreen((int)tx, (int)ty);
     }
 
     // ── Screen 0 periodic updates ─────────────────────────────────────────────
