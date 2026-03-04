@@ -1,12 +1,13 @@
 // TTGO T-Watch 2019 Firmware
 // Displays: time, GPS coordinates, satellite count, battery status,
 //           RS41 radiosonde bearing/elevation (when FSK active)
-// Serial terminal for status and commands
+// Serial terminal for status and commands (USB + Bluetooth SPP)
 
 #include <LilyGoWatch.h>
 #include <acsip.h>
 #include <math.h>
 #include <Preferences.h>
+#include <BluetoothSerial.h>
 
 // ─── Hardware objects ────────────────────────────────────────────────────────
 TTGOClass        *watch     = nullptr;
@@ -16,6 +17,34 @@ PCF8563_Class    *rtc       = nullptr;
 
 HardwareSerial   *gpsSerial = nullptr;
 Acsip             s7xg;
+
+// ─── Dual-output console (USB Serial + Bluetooth SPP) ────────────────────────
+BluetoothSerial btSerial;
+
+class DualPrint : public Print {
+public:
+    Print *a = nullptr;   // USB Serial
+    Print *b = nullptr;   // Bluetooth Serial
+    size_t write(uint8_t c) override {
+        if (a) a->write(c);
+        if (b) b->write(c);
+        return 1;
+    }
+    size_t write(const uint8_t *buf, size_t sz) override {
+        if (a) a->write(buf, sz);
+        if (b) b->write(buf, sz);
+        return sz;
+    }
+};
+
+DualPrint con;  // console output — use con.print/println/printf everywhere
+
+static bool conAvailable() { return Serial.available() || btSerial.available(); }
+static char conRead() {
+    if (Serial.available()) return (char)Serial.read();
+    if (btSerial.available()) return (char)btSerial.read();
+    return 0;
+}
 
 // ─── State ──────────────────────────────────────────────────────────────────
 struct {
@@ -125,6 +154,15 @@ uint32_t lastGpsPoll   = 0;
 uint32_t lastBattPoll  = 0;
 uint32_t lastSerialOut = 0;
 uint32_t lastSondeDraw = 0;
+uint32_t lastRtcSync   = 0;  // millis of last RTC write
+
+// Sync RTC from GPS time, but at most once per 60 seconds
+static void syncRtcFromGps() {
+    if (millis() - lastRtcSync < 60000) return;
+    lastRtcSync = millis();
+    rtc->setDateTime(state.year, state.month, state.day,
+                     state.hour, state.minute, state.second);
+}
 
 // ─── Display helpers ─────────────────────────────────────────────────────────
 // Colour palette
@@ -580,7 +618,7 @@ static void handleRS41Line(const String &line) {
              (isdigit(lo) ? lo - '0' : (int)(toupper(lo) - 'A' + 10)));
     }
     bool ok = decodeRS41Frame(raw, rssi);
-    Serial.printf("[RS41] id=%-8s RSSI:%ddBm  %s  lat=%.4f lon=%.4f alt=%.0fm sats=%d T=%.1f°C\n",
+    con.printf("[RS41] id=%-8s RSSI:%ddBm  %s  lat=%.4f lon=%.4f alt=%.0fm sats=%d T=%.1f°C\n",
                   sonde.id[0] ? sonde.id : "?",
                   rssi, ok ? "FIX" : "no-fix",
                   sonde.lat, sonde.lon, sonde.alt, sonde.sats, sonde.temp);
@@ -618,9 +656,9 @@ static bool initS7XG() {
     gpsSerial = new HardwareSerial(1);
     gpsSerial->begin(115200, SERIAL_8N1, GPS_RX, GPS_TX);
 
-    Serial.println("[S7XG] Calling s7xg.begin()...");
+    con.println("[S7XG] Calling s7xg.begin()...");
     if (!s7xg.begin(*gpsSerial)) {
-        Serial.println("[S7XG] Init FAILED – module not responding");
+        con.println("[S7XG] Init FAILED – module not responding");
         return false;
     }
 
@@ -633,7 +671,7 @@ static bool initS7XG() {
     strncpy(hwBuf,   hw  ? hw  : "?", sizeof(hwBuf)  - 1);
     const char *uuid = s7xg.getUUID();
     strncpy(uuidBuf, uuid ? uuid : "?", sizeof(uuidBuf) - 1);
-    Serial.printf("[S7XG] FW: %s  HW: %s  UUID: %s\n", fwBuf, hwBuf, uuidBuf);
+    con.printf("[S7XG] FW: %s  HW: %s  UUID: %s\n", fwBuf, hwBuf, uuidBuf);
 
     // Configure GPS
     s7xg.setLevelShift(true);
@@ -644,7 +682,7 @@ static bool initS7XG() {
     s7xg.setPositioningCycle(1000);
     s7xg.setMode(S7XG_GPS_MODE_MANUAL);
 
-    Serial.println("[S7XG] GPS started (hot start, GPS+GLONASS)");
+    con.println("[S7XG] GPS started (hot start, GPS+GLONASS)");
     return true;
 }
 
@@ -656,7 +694,7 @@ static void pollGpsNmea() {
     if (!gpsSerial || !state.s7xgDetected) return;
     if (sonde.active) return;  // don't block RS41 reception
 
-    Serial.println("[NMEA] Polling for sats/time...");
+    con.println("[NMEA] Polling for sats/time...");
 
     // Drain stale data
     while (gpsSerial->available()) gpsSerial->read();
@@ -748,7 +786,7 @@ static void pollGpsNmea() {
     // Update state with parsed values
     if (parsedSats >= 0) {
         state.satellites = parsedSats;
-        Serial.printf("[NMEA] Sats: %d\n", parsedSats);
+        con.printf("[NMEA] Sats: %d\n", parsedSats);
     }
     if (parsedHour != 0xFF && parsedYear >= 2020) {
         state.hour   = parsedHour;
@@ -757,15 +795,13 @@ static void pollGpsNmea() {
         state.year   = parsedYear;
         state.month  = parsedMonth;
         state.day    = parsedDay;
-        // Sync RTC with GPS time from NMEA
-        rtc->setDateTime(state.year, state.month, state.day,
-                         state.hour, state.minute, state.second);
-        Serial.printf("[NMEA] Time: %04d-%02d-%02d %02d:%02d:%02d\n",
+        syncRtcFromGps();
+        con.printf("[NMEA] Time: %04d-%02d-%02d %02d:%02d:%02d\n",
                       parsedYear, parsedMonth, parsedDay,
                       parsedHour, parsedMin, parsedSec);
     }
     if (parsedSats < 0 && parsedHour == 0xFF) {
-        Serial.printf("[NMEA] No data parsed (done=%d)\n", gotDone);
+        con.printf("[NMEA] No data parsed (done=%d)\n", gotDone);
     }
 }
 
@@ -791,11 +827,9 @@ static void pollGPS() {
             state.minute  = data.dd.datetime.minute;
             state.second  = data.dd.datetime.second;
 
-            // Sync RTC from GPS once per fix
-            rtc->setDateTime(state.year, state.month, state.day,
-                             state.hour, state.minute, state.second);
+            syncRtcFromGps();
 
-            Serial.printf("[GPS] Fix: %.6f, %.6f  UTC: %04d-%02d-%02d %02d:%02d:%02d\n",
+            con.printf("[GPS] Fix: %.6f, %.6f  UTC: %04d-%02d-%02d %02d:%02d:%02d\n",
                           state.lat, state.lon,
                           state.year, state.month, state.day,
                           state.hour, state.minute, state.second);
@@ -810,15 +844,14 @@ static void pollGPS() {
                 state.hour   = data.dd.datetime.hour;
                 state.minute = data.dd.datetime.minute;
                 state.second = data.dd.datetime.second;
-                rtc->setDateTime(state.year, state.month, state.day,
-                                 state.hour, state.minute, state.second);
+                syncRtcFromGps();
             }
-            Serial.println("[GPS] DD returned zeros (no position fix)");
+            con.println("[GPS] DD returned zeros (no position fix)");
         }
     } else {
         state.hasFix = false;
         if (ret != S7XG_OK) {
-            Serial.printf("[GPS] No fix (ret=%d)\n", ret);
+            con.printf("[GPS] No fix (ret=%d)\n", ret);
         }
     }
 }
@@ -830,34 +863,34 @@ static void printSerialStatus() {
     if (pct > 100.0f) pct = 100.0f;
     if (pct < 0.0f)   pct = 0.0f;
 
-    Serial.println("------ T-Watch Status ------");
-    Serial.printf("  Time   : %04d-%02d-%02d %02d:%02d:%02d\n",
+    con.println("------ T-Watch Status ------");
+    con.printf("  Time   : %04d-%02d-%02d %02d:%02d:%02d\n",
                   d.year, d.month, d.day, d.hour, d.minute, d.second);
     if (state.hasFix) {
-        Serial.printf("  GPS    : %.6f, %.6f  (3D fix, %d sats)\n",
+        con.printf("  GPS    : %.6f, %.6f  (3D fix, %d sats)\n",
                       state.lat, state.lon, state.satellites);
     } else if (state.satellites > 0) {
-        Serial.printf("  GPS    : searching... (%d sats visible)\n", state.satellites);
+        con.printf("  GPS    : searching... (%d sats visible)\n", state.satellites);
     } else {
-        Serial.printf("  GPS    : searching... (sats: %s)\n",
+        con.printf("  GPS    : searching... (sats: %s)\n",
                       state.satellites >= 0 ? "0" : "N/A");
     }
-    Serial.printf("  Battery: %.3fV  %.0f%%  %s\n",
+    con.printf("  Battery: %.3fV  %.0f%%  %s\n",
                   state.battVoltage, pct,
                   power->isChargingIRQ() ? "CHARGING" : "discharging");
-    Serial.printf("  S7XG   : %s  FW: %s\n",
+    con.printf("  S7XG   : %s  FW: %s\n",
                   state.s7xgDetected ? "detected" : "NOT FOUND",
                   state.fwVersion[0] ? state.fwVersion : "-");
-    Serial.println("----------------------------");
+    con.println("----------------------------");
 }
 
 // Send a raw AT command to the S7XG and print the response
 static void s7xgRaw(const char *atCmd, uint32_t timeoutMs = 2000) {
-    if (!gpsSerial) { Serial.println("[RAW] gpsSerial not init"); return; }
+    if (!gpsSerial) { con.println("[RAW] gpsSerial not init"); return; }
     // Drain stale input
     while (gpsSerial->available()) gpsSerial->read();
 
-    Serial.printf("[S7XG >>] %s\n", atCmd);
+    con.printf("[S7XG >>] %s\n", atCmd);
     gpsSerial->println(atCmd);
 
     uint32_t deadline = millis() + timeoutMs;
@@ -876,21 +909,21 @@ static void s7xgRaw(const char *atCmd, uint32_t timeoutMs = 2000) {
 done:
     resp.trim();
     if (resp.length() == 0) resp = "(no response / timeout)";
-    Serial.printf("[S7XG <<] %s\n", resp.c_str());
+    con.printf("[S7XG <<] %s\n", resp.c_str());
 }
 
 static void handleSerialCommand(const String &cmd) {
     if (cmd == "status" || cmd == "s") {
         printSerialStatus();
     } else if (cmd == "gpsreset") {
-        Serial.println("[CMD] Resetting GPS...");
+        con.println("[CMD] Resetting GPS...");
         s7xg.gpsReset();
         delay(500);
         s7xg.setStart(S7XG_GPS_START_COLD);
         state.hasFix = false;
-        Serial.println("[CMD] GPS cold-started");
+        con.println("[CMD] GPS cold-started");
     } else if (cmd == "reboot") {
-        Serial.println("[CMD] Rebooting...");
+        con.println("[CMD] Rebooting...");
         delay(200);
         ESP.restart();
     } else if (cmd.startsWith("time ")) {
@@ -898,26 +931,26 @@ static void handleSerialCommand(const String &cmd) {
         if (sscanf(cmd.c_str() + 5, "%d:%d:%d", &hh, &mm, &ss) == 3) {
             RTC_Date d = rtc->getDateTime();
             rtc->setDateTime(d.year, d.month, d.day, hh, mm, ss);
-            Serial.printf("[CMD] Time set to %02d:%02d:%02d\n", hh, mm, ss);
+            con.printf("[CMD] Time set to %02d:%02d:%02d\n", hh, mm, ss);
         } else {
-            Serial.println("[CMD] Usage: time HH:MM:SS");
+            con.println("[CMD] Usage: time HH:MM:SS");
         }
     } else if (cmd.startsWith("date ")) {
         int yr, mo, dy;
         if (sscanf(cmd.c_str() + 5, "%d-%d-%d", &yr, &mo, &dy) == 3) {
             RTC_Date d = rtc->getDateTime();
             rtc->setDateTime(yr, mo, dy, d.hour, d.minute, d.second);
-            Serial.printf("[CMD] Date set to %04d-%02d-%02d\n", yr, mo, dy);
+            con.printf("[CMD] Date set to %04d-%02d-%02d\n", yr, mo, dy);
         } else {
-            Serial.println("[CMD] Usage: date YYYY-MM-DD");
+            con.println("[CMD] Usage: date YYYY-MM-DD");
         }
     } else if (cmd.startsWith("raw ")) {
         // Forward raw AT command to S7XG and print response
         s7xgRaw(cmd.c_str() + 4);
     } else if (cmd == "coldbridge") {
         // Power-cycle S7XG via AXP202 LDO4, then raw bridge — probes all commands before GPS starts
-        if (!gpsSerial) { Serial.println("[COLDBRIDGE] gpsSerial not init"); return; }
-        Serial.println("[COLDBRIDGE] Power-cycling S7XG via LDO3+LDO4...");
+        if (!gpsSerial) { con.println("[COLDBRIDGE] gpsSerial not init"); return; }
+        con.println("[COLDBRIDGE] Power-cycling S7XG via LDO3+LDO4...");
         power->setPowerOutPut(AXP202_LDO4, AXP202_OFF);
         power->setPowerOutPut(AXP202_LDO3, AXP202_OFF);
         delay(1500);  // ensure module fully loses power
@@ -927,15 +960,15 @@ static void handleSerialCommand(const String &cmd) {
         power->setPowerOutPut(AXP202_LDO3, AXP202_ON);
         delay(3000);  // wait for STM32 boot + settle
         while (gpsSerial->available()) gpsSerial->read();
-        Serial.println("[COLDBRIDGE] S7XG booted fresh. Now in raw bridge mode (type 'exit' to leave).");
-        Serial.println("[COLDBRIDGE] GPS NOT started — all commands available. Try: sip get_ver, rf get_freq, etc.");
+        con.println("[COLDBRIDGE] S7XG booted fresh. Now in raw bridge mode (type 'exit' to leave).");
+        con.println("[COLDBRIDGE] GPS NOT started — all commands available. Try: sip get_ver, rf get_freq, etc.");
 
         String bridgeBuf = "";
         bool bridgeActive = true;
         uint32_t lastActivity = millis();
         while (bridgeActive) {
-            if (Serial.available()) {
-                char c = (char)Serial.read();
+            if (conAvailable()) {
+                char c = conRead();
                 if (c == 0x03) { bridgeActive = false; break; }
                 bridgeBuf += c;
                 if (c == '\n' || c == '\r') {
@@ -946,20 +979,20 @@ static void handleSerialCommand(const String &cmd) {
                     lastActivity = millis();
                 }
             }
-            if (gpsSerial->available()) { Serial.write((char)gpsSerial->read()); lastActivity = millis(); }
+            if (gpsSerial->available()) { con.write((char)gpsSerial->read()); lastActivity = millis(); }
             if (millis() - lastActivity > 300000) bridgeActive = false;
         }
         // Re-init GPS
-        Serial.println("\n[COLDBRIDGE] Re-initializing S7XG GPS...");
+        con.println("\n[COLDBRIDGE] Re-initializing S7XG GPS...");
         state.s7xgDetected = initS7XG();
-        Serial.println("[COLDBRIDGE] Done.");
+        con.println("[COLDBRIDGE] Done.");
 
     } else if (cmd == "bridge") {
         // Full serial bridge to S7XG: pauses all library polling, passes bytes raw
         // Exit with Ctrl-C (0x03) or type "exit" on a line by itself
-        if (!gpsSerial) { Serial.println("[BRIDGE] gpsSerial not init"); return; }
-        Serial.println("[BRIDGE] Entering raw S7XG bridge. Send 'exit' to leave.");
-        Serial.println("[BRIDGE] All library GPS polling suspended.");
+        if (!gpsSerial) { con.println("[BRIDGE] gpsSerial not init"); return; }
+        con.println("[BRIDGE] Entering raw S7XG bridge. Send 'exit' to leave.");
+        con.println("[BRIDGE] All library GPS polling suspended.");
         // Stop GPS to make the module responsive to all commands
         gpsSerial->println("gps set_mode off");
         delay(500);
@@ -969,9 +1002,9 @@ static void handleSerialCommand(const String &cmd) {
         bool bridgeActive = true;
         uint32_t lastActivity = millis();
         while (bridgeActive) {
-            // USB → S7XG
-            if (Serial.available()) {
-                char c = (char)Serial.read();
+            // Console → S7XG
+            if (conAvailable()) {
+                char c = conRead();
                 if (c == 0x03) { bridgeActive = false; break; } // Ctrl-C
                 bridgeBuf += c;
                 if (c == '\n' || c == '\r') {
@@ -987,44 +1020,44 @@ static void handleSerialCommand(const String &cmd) {
             // S7XG → USB
             if (gpsSerial->available()) {
                 char c = (char)gpsSerial->read();
-                Serial.write(c);
+                con.write(c);
                 lastActivity = millis();
             }
             // Idle timeout after 3 minutes
             if (millis() - lastActivity > 180000) bridgeActive = false;
         }
         // Restart GPS
-        Serial.println("\n[BRIDGE] Exiting. Restarting GPS...");
+        con.println("\n[BRIDGE] Exiting. Restarting GPS...");
         s7xg.setLevelShift(true);
         s7xg.setStart(S7XG_GPS_START_HOT);
         s7xg.setSatelliteSystem(S7XG_SATELLITE_GPS_GLONASS);
         s7xg.setPositioningCycle(1000);
         s7xg.setMode(S7XG_GPS_MODE_MANUAL);
         lastGpsPoll = millis();
-        Serial.println("[BRIDGE] GPS restarted.");
+        con.println("[BRIDGE] GPS restarted.");
     } else if (cmd == "help" || cmd == "h" || cmd == "?") {
-        Serial.println("Commands:");
-        Serial.println("  status / s          - print full status");
-        Serial.println("  gpsreset            - cold-restart GPS");
-        Serial.println("  gpsraw [sec]        - dump raw NMEA from GPS for N seconds (default 30)");
-        Serial.println("  gpsdiag             - probe GPS: toggle level-shift, try baud rates & pins");
-        Serial.println("  time HH:MM:SS       - set RTC time");
-        Serial.println("  date YYYY-MM-DD     - set RTC date");
-        Serial.println("  reboot              - restart ESP32");
-        Serial.println("  fskstart [freq_MHz] - start RS41 FSK receive (e.g. fskstart 403.0)");
-        Serial.println("  fskstop             - stop FSK receive");
-        Serial.println("  txcarrier [freq_MHz]- transmit continuous carrier (e.g. txcarrier 403.0)");
-        Serial.println("  txstop              - stop carrier / FSK transmit");
-        Serial.println("  coldbridge          - power-cycle S7XG then raw bridge");
-        Serial.println("  bridge              - raw serial bridge to S7XG");
-        Serial.println("    e.g.  raw sip get_ver");
-        Serial.println("    e.g.  raw gps get_data dd");
-        Serial.println("    e.g.  raw rf set_freq 403000000");
-        Serial.println("    e.g.  raw rf rssi      (300 ms peak RSSI)");
-        Serial.println("    e.g.  raw rf rawmode   (continuous RX + RSSI snapshot)");
+        con.println("Commands:");
+        con.println("  status / s          - print full status");
+        con.println("  gpsreset            - cold-restart GPS");
+        con.println("  gpsraw [sec]        - dump raw NMEA from GPS for N seconds (default 30)");
+        con.println("  gpsdiag             - probe GPS: toggle level-shift, try baud rates & pins");
+        con.println("  time HH:MM:SS       - set RTC time");
+        con.println("  date YYYY-MM-DD     - set RTC date");
+        con.println("  reboot              - restart ESP32");
+        con.println("  fskstart [freq_MHz] - start RS41 FSK receive (e.g. fskstart 403.0)");
+        con.println("  fskstop             - stop FSK receive");
+        con.println("  txcarrier [freq_MHz]- transmit continuous carrier (e.g. txcarrier 403.0)");
+        con.println("  txstop              - stop carrier / FSK transmit");
+        con.println("  coldbridge          - power-cycle S7XG then raw bridge");
+        con.println("  bridge              - raw serial bridge to S7XG");
+        con.println("    e.g.  raw sip get_ver");
+        con.println("    e.g.  raw gps get_data dd");
+        con.println("    e.g.  raw rf set_freq 403000000");
+        con.println("    e.g.  raw rf rssi      (300 ms peak RSSI)");
+        con.println("    e.g.  raw rf rawmode   (continuous RX + RSSI snapshot)");
     } else if (cmd == "gpsdiag") {
-        if (!gpsSerial) { Serial.println("[GPSDIAG] gpsSerial not init"); return; }
-        Serial.println("[GPSDIAG] Sending 'gps diag' to STM32. Takes ~20 seconds...");
+        if (!gpsSerial) { con.println("[GPSDIAG] gpsSerial not init"); return; }
+        con.println("[GPSDIAG] Sending 'gps diag' to STM32. Takes ~20 seconds...");
         while (gpsSerial->available()) gpsSerial->read();
         gpsSerial->println("gps diag");
         // Stream all output for 25 seconds (diag takes ~18s)
@@ -1033,22 +1066,22 @@ static void handleSerialCommand(const String &cmd) {
             while (gpsSerial->available()) {
                 char c = (char)gpsSerial->read();
                 if (c == '\r') continue;
-                Serial.write(c);
+                con.write(c);
             }
             delay(5);
         }
         while (gpsSerial->available()) gpsSerial->read();
-        Serial.println("\n[GPSDIAG] Done.");
+        con.println("\n[GPSDIAG] Done.");
     } else if (cmd.startsWith("gpsraw")) {
-        if (!gpsSerial) { Serial.println("[GPSRAW] gpsSerial not init"); return; }
+        if (!gpsSerial) { con.println("[GPSRAW] gpsSerial not init"); return; }
         int sec = 30;
         if (cmd.length() > 7) sec = cmd.substring(7).toInt();
         if (sec < 1 || sec > 120) sec = 30;
 
-        Serial.printf("[GPSRAW] Requesting raw NMEA dump for %d seconds from STM32...\n", sec);
-        Serial.println("[GPSRAW] Watch for $GP/$GN/$GI NMEA sentences.");
-        Serial.println("[GPSRAW] No sentences = GPS chip not powered or not initialized.");
-        Serial.println("[GPSRAW] Press 'q' + Enter or Ctrl-C to abort early.\n");
+        con.printf("[GPSRAW] Requesting raw NMEA dump for %d seconds from STM32...\n", sec);
+        con.println("[GPSRAW] Watch for $GP/$GN/$GI NMEA sentences.");
+        con.println("[GPSRAW] No sentences = GPS chip not powered or not initialized.");
+        con.println("[GPSRAW] Press 'q' + Enter or Ctrl-C to abort early.\n");
 
         // Stop FSK if active (avoid corrupted output mix)
         if (sonde.active) {
@@ -1078,7 +1111,7 @@ static void handleSerialCommand(const String &cmd) {
                     } else if (rxLine.indexOf("raw_dump_done") >= 0) {
                         goto dump_done;
                     } else if (rxLine.length() > 0) {
-                        Serial.println(rxLine);
+                        con.println(rxLine);
                         lineCount++;
                     }
                     rxLine = "";
@@ -1086,8 +1119,8 @@ static void handleSerialCommand(const String &cmd) {
                     rxLine += c;
                 }
             }
-            if (Serial.available()) {
-                char esc = Serial.read();
+            if (conAvailable()) {
+                char esc = conRead();
                 if (esc == 0x03 || esc == 'q') {
                     gpsSerial->write('\n');  // poke STM32 to abort
                     break;
@@ -1096,11 +1129,11 @@ static void handleSerialCommand(const String &cmd) {
             delay(5);
         }
         dump_done:
-        Serial.printf("\n[GPSRAW] Done. %d NMEA lines received.\n", lineCount);
+        con.printf("\n[GPSRAW] Done. %d NMEA lines received.\n", lineCount);
         if (lineCount == 0)
-            Serial.println("[GPSRAW] Hint: try 'gpsdiag' to check GPS pin states and byte count.");
+            con.println("[GPSRAW] Hint: try 'gpsdiag' to check GPS pin states and byte count.");
         else if (lineCount > 0 && lineCount < 5)
-            Serial.println("[GPSRAW] Got some data. If no $GPRMC with valid fix, GPS has no satellite lock.");
+            con.println("[GPSRAW] Got some data. If no $GPRMC with valid fix, GPS has no satellite lock.");
 
         // Restore FSK if it was active
         if (sonde.active) {
@@ -1113,7 +1146,7 @@ static void handleSerialCommand(const String &cmd) {
         float mhz = sonde.freqMHz;
         if (cmd.length() > 9) mhz = cmd.substring(9).toFloat();
         if (mhz < 137.0f || mhz > 525.0f) {
-            Serial.println("[FSK] Frequency out of range (137–525 MHz)");
+            con.println("[FSK] Frequency out of range (137–525 MHz)");
             return;
         }
         sonde.freqMHz = mhz;
@@ -1124,18 +1157,18 @@ static void handleSerialCommand(const String &cmd) {
         snprintf(atcmd, sizeof(atcmd), "rf fsk_start %.0f", mhz * 1e6f);
         s7xgRaw(atcmd, 3000);
         nvsSave();   // persist frequency
-        Serial.printf("[FSK] Started at %.3f MHz\n", mhz);
+        con.printf("[FSK] Started at %.3f MHz\n", mhz);
         lastSondeDraw = 0;
     } else if (cmd == "fskstop") {
         sonde.active = false;
         s7xgRaw("rf fsk_stop", 2000);
-        Serial.println("[FSK] Stopped");
+        con.println("[FSK] Stopped");
         lastSondeDraw = 0;
     } else if (cmd.startsWith("txcarrier")) {
         float mhz = sonde.freqMHz;
         if (cmd.length() > 10) mhz = cmd.substring(10).toFloat();
         if (mhz < 137.0f || mhz > 525.0f) {
-            Serial.println("[TX] Frequency out of range (137–525 MHz)");
+            con.println("[TX] Frequency out of range (137–525 MHz)");
             return;
         }
         sonde.freqMHz = mhz;
@@ -1143,44 +1176,53 @@ static void handleSerialCommand(const String &cmd) {
         char atcmd[40];
         snprintf(atcmd, sizeof(atcmd), "rf tx_carrier %.0f", mhz * 1e6f);
         s7xgRaw(atcmd, 3000);
-        Serial.printf("[TX] Carrier on %.4f MHz — use 'txstop' to stop\n", mhz);
+        con.printf("[TX] Carrier on %.4f MHz — use 'txstop' to stop\n", mhz);
     } else if (cmd == "txstop") {
         sonde.active = false;
         s7xgRaw("rf fsk_stop", 2000);
-        Serial.println("[TX] Carrier stopped");
+        con.println("[TX] Carrier stopped");
     } else if (cmd == "touchtest") {
-        Serial.println("[TOUCH] Polling for 5 seconds — touch the screen...");
+        con.println("[TOUCH] Polling for 5 seconds — touch the screen...");
         uint32_t end = millis() + 5000;
         int count = 0;
         while (millis() < end) {
             if (watch->touched()) {
                 int16_t tx, ty;
                 watch->getTouch(tx, ty);
-                Serial.printf("[TOUCH] x=%d y=%d\n", tx, ty);
+                con.printf("[TOUCH] x=%d y=%d\n", tx, ty);
                 count++;
                 delay(200);
             }
             delay(20);
         }
-        Serial.printf("[TOUCH] %d events detected\n", count);
+        con.printf("[TOUCH] %d events detected\n", count);
     } else if (cmd.length() > 0) {
-        Serial.printf("[CMD] Unknown: '%s'  (type 'help')\n", cmd.c_str());
+        con.printf("[CMD] Unknown: '%s'  (type 'help')\n", cmd.c_str());
     }
 }
 
 static String serialBuf;
+static String btBuf;
 
 static void readSerial() {
     while (Serial.available()) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {
             serialBuf.trim();
-            if (serialBuf.length() > 0) {
-                handleSerialCommand(serialBuf);
-            }
+            if (serialBuf.length() > 0) handleSerialCommand(serialBuf);
             serialBuf = "";
         } else {
             serialBuf += c;
+        }
+    }
+    while (btSerial.available()) {
+        char c = (char)btSerial.read();
+        if (c == '\n' || c == '\r') {
+            btBuf.trim();
+            if (btBuf.length() > 0) handleSerialCommand(btBuf);
+            btBuf = "";
+        } else {
+            btBuf += c;
         }
     }
 }
@@ -1286,14 +1328,14 @@ static void handleTouchFreqScreen(int tx, int ty) {
         if (sonde.active) {
             sonde.active = false;
             s7xgRaw("rf fsk_stop", 2000);
-            Serial.println("[FSK] Stopped via touch");
+            con.println("[FSK] Stopped via touch");
         } else {
             sonde.active  = true;
             sonde.hasFix  = false;
             char atcmd[32];
             snprintf(atcmd, sizeof(atcmd), "rf fsk_start %.0f", sonde.freqMHz * 1e6f);
             s7xgRaw(atcmd, 3000);
-            Serial.printf("[FSK] Started at %.3f MHz via touch\n", sonde.freqMHz);
+            con.printf("[FSK] Started at %.3f MHz via touch\n", sonde.freqMHz);
             lastSondeDraw = 0;
         }
         drawFreqScreen(false);
@@ -1718,7 +1760,7 @@ static void handleTouchSettingsScreen(int tx, int ty) {
             applyBrightness();
             nvsSave();
             drawSettingsScreen(false);
-            Serial.printf("[SETTINGS] Brightness → %d\n", brightness);
+            con.printf("[SETTINGS] Brightness → %d\n", brightness);
             return;
         }
     }
@@ -1752,14 +1794,17 @@ static void switchScreen(uint8_t screen) {
             drawSettingsScreen(true);
             break;
     }
-    Serial.printf("[UI] Screen %d\n", screen);
+    con.printf("[UI] Screen %d\n", screen);
 }
 
 // ─── setup / loop ─────────────────────────────────────────────────────────────
 void setup() {
     Serial.begin(115200);
+    btSerial.begin("T-Watch");   // Bluetooth SPP name
+    con.a = &Serial;
+    con.b = &btSerial;
     delay(200);
-    Serial.println("\n\n===== T-Watch 2019 Starting =====");
+    con.println("\n\n===== T-Watch 2019 Starting =====");
 
     watch = TTGOClass::getWatch();
     watch->begin();
@@ -1770,22 +1815,22 @@ void setup() {
 
     // Load persisted frequency, sonde ID and last coordinates
     nvsLoad();
-    Serial.printf("[NVS] freq=%.3f MHz  id='%s'  lat=%.4f lon=%.4f alt=%.0fm\n",
+    con.printf("[NVS] freq=%.3f MHz  id='%s'  lat=%.4f lon=%.4f alt=%.0fm\n",
                   sonde.freqMHz, sonde.id, sonde.lat, sonde.lon, sonde.alt);
 
     // Backlight on (128 / 255)
     watch->openBL();
     applyBrightness();
 
-    Serial.println("[HW] Display, power, RTC initialised");
+    con.println("[HW] Display, power, RTC initialised");
 
     // Set a sane default time if RTC is not set (year 0 = uninitialised)
     RTC_Date d = rtc->getDateTime();
     if (d.year < 2020) {
         rtc->setDateTime(2025, 1, 1, 0, 0, 0);
-        Serial.println("[RTC] Set to default 2025-01-01 00:00:00");
+        con.println("[RTC] Set to default 2025-01-01 00:00:00");
     } else {
-        Serial.printf("[RTC] Time: %04d-%02d-%02d %02d:%02d:%02d\n",
+        con.printf("[RTC] Time: %04d-%02d-%02d %02d:%02d:%02d\n",
                       d.year, d.month, d.day, d.hour, d.minute, d.second);
     }
 
@@ -1810,12 +1855,12 @@ void setup() {
         tft->setTextColor(C_GPS_NO, C_BG);
         tft->setCursor(4, Y_GPS_TOP + 10);
         tft->print("S7XG NOT FOUND      ");
-        Serial.println("[S7XG] Not found – GPS unavailable. Check wiring.");
+        con.println("[S7XG] Not found – GPS unavailable. Check wiring.");
     }
 
     updateGpsSection();
 
-    Serial.println("[READY] Serial terminal active. Type 'help' for commands.");
+    con.println("[READY] Serial terminal active. Type 'help' for commands.");
     printSerialStatus();
 
     // ── Button (AXP202 PEK) interrupt for screen cycling ─────────────────────
@@ -1826,7 +1871,7 @@ void setup() {
 
     // ── Touch (already initialised by watch->begin(); just wake it up) ────────
     watch->touchToMonitor();
-    Serial.printf("[TOUCH] FocalTech probe: %d touch point(s) at boot\n",
+    con.printf("[TOUCH] FocalTech probe: %d touch point(s) at boot\n",
                   watch->touch->getTouched());
 }
 
