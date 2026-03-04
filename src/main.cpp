@@ -261,16 +261,22 @@ static void updateGpsSection() {
         tft->print("(may take a few minutes)");
     }
 
-    snprintf(buf, sizeof(buf), state.satellites >= 0 ? "%d" : "--",
-             state.satellites);
-    drawKV(4, y + 32, "Sats: ", buf, state.hasFix ? C_GPS_OK : C_GPS_NO);
+    // Satellite count + fix indicator on same line
+    if (state.satellites >= 0) {
+        snprintf(buf, sizeof(buf), "%d sats", state.satellites);
+    } else {
+        snprintf(buf, sizeof(buf), "-- sats");
+    }
+    drawKV(4, y + 32, "", buf, state.hasFix ? C_GPS_OK : C_GPS_NO);
 
-    snprintf(buf, sizeof(buf), "%s", state.hasFix ? "FIX OK" : "NO FIX");
-    tft->setTextColor(state.hasFix ? C_GPS_OK : C_GPS_NO, C_BG);
+    // Right-aligned fix quality indicator
+    const char *fixLabel = state.hasFix ? "3D FIX" : (state.satellites > 0 ? "NO FIX" : "SEARCH");
+    uint16_t fixColor = state.hasFix ? C_GPS_OK : (state.satellites > 0 ? C_BATT : C_GPS_NO);
+    tft->setTextColor(fixColor, C_BG);
     tft->setTextFont(2);
-    int16_t sw = tft->textWidth(buf, 2);
+    int16_t sw = tft->textWidth(fixLabel, 2);
     tft->setCursor(240 - sw - 4, y + 32);
-    tft->print(buf);
+    tft->print(fixLabel);
 }
 
 static void updateBattSection() {
@@ -642,21 +648,125 @@ static bool initS7XG() {
     return true;
 }
 
-// Try to get satellite count by sending a raw AT command between Acsip calls.
-// S7XG may support a custom command – we read any response containing a number.
-static int8_t querySatCount() {
-    if (!gpsSerial) return -1;
+// Parse satellite count and time from a brief NMEA raw dump.
+// Only call when sonde RX is NOT active (raw_dump blocks STM32).
+// Sends "gps raw_dump 2" and parses $GPGGA/$GNGGA for sat count,
+// $GNRMC/$GPRMC for time, $GNZDA for date+time.
+static void pollGpsNmea() {
+    if (!gpsSerial || !state.s7xgDetected) return;
+    if (sonde.active) return;  // don't block RS41 reception
 
-    // Drain stale bytes
-    uint32_t drainEnd = millis() + 50;
-    while (millis() < drainEnd && gpsSerial->available()) gpsSerial->read();
+    Serial.println("[NMEA] Polling for sats/time...");
 
-    // Ask the module for NMEA RMC (which may have satellite-count adjacent data)
-    // The S7XG "gps get_data raw" response is the most reliable data we can get;
-    // satellite count isn't in the standard response, so we return -1 here and
-    // let the GPS fix status serve as a proxy indicator.
-    // A future firmware update on the S7XG may expose this via "gps get_sats".
-    return -1;
+    // Drain stale data
+    while (gpsSerial->available()) gpsSerial->read();
+
+    gpsSerial->println("gps raw_dump 2");
+
+    // Read NMEA for up to 3.5 seconds (2s dump + margin)
+    uint32_t endMs = millis() + 3500;
+    String line;
+    bool gotDone = false;
+    int8_t  parsedSats = -1;
+    uint8_t parsedHour = 0xFF, parsedMin = 0, parsedSec = 0;
+    uint16_t parsedYear = 0;
+    uint8_t  parsedMonth = 0, parsedDay = 0;
+
+    while (millis() < endMs) {
+        while (gpsSerial->available()) {
+            char c = (char)gpsSerial->read();
+            if (c == '\n') {
+                line.trim();
+                // Parse $GPGGA or $GNGGA for satellite count
+                // Format: $G?GGA,HHMMSS.ss,lat,N,lon,E,qual,numSV,...
+                if (line.startsWith("$GPGGA") || line.startsWith("$GNGGA")) {
+                    int field = 0, start = 0;
+                    for (int i = 0; i <= (int)line.length(); i++) {
+                        if (i == (int)line.length() || line[i] == ',' || line[i] == '*') {
+                            if (field == 7) {  // numSatellites
+                                String val = line.substring(start, i);
+                                if (val.length() > 0) parsedSats = (int8_t)val.toInt();
+                            }
+                            field++;
+                            start = i + 1;
+                        }
+                    }
+                }
+                // Parse $GNRMC or $GPRMC for time
+                // Format: $G?RMC,HHMMSS.ss,status,lat,...,date,...
+                else if (line.startsWith("$GNRMC") || line.startsWith("$GPRMC")) {
+                    int field = 0, start = 0;
+                    for (int i = 0; i <= (int)line.length(); i++) {
+                        if (i == (int)line.length() || line[i] == ',' || line[i] == '*') {
+                            String val = line.substring(start, i);
+                            if (field == 1 && val.length() >= 6) {  // time HHMMSS
+                                parsedHour = val.substring(0, 2).toInt();
+                                parsedMin  = val.substring(2, 4).toInt();
+                                parsedSec  = val.substring(4, 6).toInt();
+                            } else if (field == 9 && val.length() == 6) {  // date DDMMYY
+                                parsedDay   = val.substring(0, 2).toInt();
+                                parsedMonth = val.substring(2, 4).toInt();
+                                parsedYear  = 2000 + val.substring(4, 6).toInt();
+                            }
+                            field++;
+                            start = i + 1;
+                        }
+                    }
+                }
+                // Parse $GNZDA for full date+time
+                // Format: $GNZDA,HHMMSS.ss,DD,MM,YYYY,ltzh,ltzn*cs
+                else if (line.startsWith("$GNZDA")) {
+                    int field = 0, start = 0;
+                    for (int i = 0; i <= (int)line.length(); i++) {
+                        if (i == (int)line.length() || line[i] == ',' || line[i] == '*') {
+                            String val = line.substring(start, i);
+                            if (field == 1 && val.length() >= 6) {
+                                parsedHour = val.substring(0, 2).toInt();
+                                parsedMin  = val.substring(2, 4).toInt();
+                                parsedSec  = val.substring(4, 6).toInt();
+                            } else if (field == 2 && val.length() > 0) parsedDay   = val.toInt();
+                            else if (field == 3 && val.length() > 0) parsedMonth = val.toInt();
+                            else if (field == 4 && val.length() > 0) parsedYear  = val.toInt();
+                            field++;
+                            start = i + 1;
+                        }
+                    }
+                }
+                else if (line.indexOf("raw_dump_done") >= 0) {
+                    gotDone = true;
+                    break;
+                }
+                line = "";
+            } else if (c != '\r') {
+                line += c;
+            }
+        }
+        if (gotDone) break;
+        delay(10);
+    }
+
+    // Update state with parsed values
+    if (parsedSats >= 0) {
+        state.satellites = parsedSats;
+        Serial.printf("[NMEA] Sats: %d\n", parsedSats);
+    }
+    if (parsedHour != 0xFF && parsedYear >= 2020) {
+        state.hour   = parsedHour;
+        state.minute = parsedMin;
+        state.second = parsedSec;
+        state.year   = parsedYear;
+        state.month  = parsedMonth;
+        state.day    = parsedDay;
+        // Sync RTC with GPS time from NMEA
+        rtc->setDateTime(state.year, state.month, state.day,
+                         state.hour, state.minute, state.second);
+        Serial.printf("[NMEA] Time: %04d-%02d-%02d %02d:%02d:%02d\n",
+                      parsedYear, parsedMonth, parsedDay,
+                      parsedHour, parsedMin, parsedSec);
+    }
+    if (parsedSats < 0 && parsedHour == 0xFF) {
+        Serial.printf("[NMEA] No data parsed (done=%d)\n", gotDone);
+    }
 }
 
 static void pollGPS() {
@@ -666,30 +776,47 @@ static void pollGPS() {
     int ret = s7xg.getData(data, S7XG_GPS_DATA_DD);
 
     if (ret == S7XG_OK && data.isValid) {
-        state.hasFix  = true;
-        state.lat     = data.dd.lat;
-        state.lon     = data.dd.lng;
-        state.year    = data.dd.datetime.year;
-        state.month   = data.dd.datetime.month;
-        state.day     = data.dd.datetime.day;
-        state.hour    = data.dd.datetime.hour;
-        state.minute  = data.dd.datetime.minute;
-        state.second  = data.dd.datetime.second;
+        // STM32 sends 0,0 coords with year=0 when no position fix;
+        // Acsip library still parses this as isValid=true (9 fields match).
+        bool realFix = (data.dd.lat != 0.0 || data.dd.lng != 0.0)
+                       && data.dd.datetime.year >= 2020;
+        if (realFix) {
+            state.hasFix  = true;
+            state.lat     = data.dd.lat;
+            state.lon     = data.dd.lng;
+            state.year    = data.dd.datetime.year;
+            state.month   = data.dd.datetime.month;
+            state.day     = data.dd.datetime.day;
+            state.hour    = data.dd.datetime.hour;
+            state.minute  = data.dd.datetime.minute;
+            state.second  = data.dd.datetime.second;
 
-        // Sync RTC from GPS once per fix
-        rtc->setDateTime(state.year, state.month, state.day,
-                         state.hour, state.minute, state.second);
+            // Sync RTC from GPS once per fix
+            rtc->setDateTime(state.year, state.month, state.day,
+                             state.hour, state.minute, state.second);
 
-        // Try satellite count (may return -1)
-        state.satellites = querySatCount();
-
-        Serial.printf("[GPS] Fix: %.6f, %.6f  UTC: %04d-%02d-%02d %02d:%02d:%02d\n",
-                      state.lat, state.lon,
-                      state.year, state.month, state.day,
-                      state.hour, state.minute, state.second);
+            Serial.printf("[GPS] Fix: %.6f, %.6f  UTC: %04d-%02d-%02d %02d:%02d:%02d\n",
+                          state.lat, state.lon,
+                          state.year, state.month, state.day,
+                          state.hour, state.minute, state.second);
+        } else {
+            state.hasFix = false;
+            // Even without position fix, STM32 may send valid time
+            // (after the STM32 firmware update that includes time always)
+            if (data.dd.datetime.year >= 2020) {
+                state.year   = data.dd.datetime.year;
+                state.month  = data.dd.datetime.month;
+                state.day    = data.dd.datetime.day;
+                state.hour   = data.dd.datetime.hour;
+                state.minute = data.dd.datetime.minute;
+                state.second = data.dd.datetime.second;
+                rtc->setDateTime(state.year, state.month, state.day,
+                                 state.hour, state.minute, state.second);
+            }
+            Serial.println("[GPS] DD returned zeros (no position fix)");
+        }
     } else {
-        state.hasFix     = false;
-        state.satellites = -1;
+        state.hasFix = false;
         if (ret != S7XG_OK) {
             Serial.printf("[GPS] No fix (ret=%d)\n", ret);
         }
@@ -707,14 +834,13 @@ static void printSerialStatus() {
     Serial.printf("  Time   : %04d-%02d-%02d %02d:%02d:%02d\n",
                   d.year, d.month, d.day, d.hour, d.minute, d.second);
     if (state.hasFix) {
-        Serial.printf("  GPS    : %.6f, %.6f  (fix OK)\n", state.lat, state.lon);
+        Serial.printf("  GPS    : %.6f, %.6f  (3D fix, %d sats)\n",
+                      state.lat, state.lon, state.satellites);
+    } else if (state.satellites > 0) {
+        Serial.printf("  GPS    : searching... (%d sats visible)\n", state.satellites);
     } else {
-        Serial.println("  GPS    : searching...");
-    }
-    if (state.satellites >= 0) {
-        Serial.printf("  Sats   : %d\n", state.satellites);
-    } else {
-        Serial.println("  Sats   : N/A");
+        Serial.printf("  GPS    : searching... (sats: %s)\n",
+                      state.satellites >= 0 ? "0" : "N/A");
     }
     Serial.printf("  Battery: %.3fV  %.0f%%  %s\n",
                   state.battVoltage, pct,
@@ -1762,6 +1888,12 @@ void loop() {
     if (state.s7xgDetected && (now - lastGpsPoll >= gpsPeriod)) {
         lastGpsPoll = now;
         pollGPS();
+        // NMEA poll for sats/time (only when sonde RX inactive, every other cycle)
+        static uint32_t lastNmeaPoll = 0;
+        if (!sonde.active && (now - lastNmeaPoll >= 15000)) {
+            lastNmeaPoll = now;
+            pollGpsNmea();
+        }
         if (currentScreen == 0) updateGpsSection();
     }
 

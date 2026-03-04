@@ -402,16 +402,24 @@ static void initGPS() {
     gpsCmd("@GSR");                // Start positioning
 }
 
+static uint32_t lastGpsByte = 0;  // millis of last byte from GPS UART
+
 static void pollGPS() {
     while (GpsSerial.available()) {
         gps.encode(GpsSerial.read());
+        lastGpsByte = millis();
+    }
+    // Auto-reinit GPS if silent for 30 seconds (handles ST-LINK interference etc.)
+    if (lastGpsByte > 0 && (millis() - lastGpsByte > 30000)) {
+        initGPS();
+        lastGpsByte = millis();  // prevent immediate re-trigger
     }
 }
 
 // Emit GPS data in the Acsip "DD" format so the existing ESP32 firmware parses it:
 // "DD UTC( YYYY/MM/DD HH:MM:SS ) LAT( lat N ) LONG( lon E ) POSITIONING( Xs )"
 static void sendGpsDD() {
-    char buf[192];
+    char buf[220];
     if (gps.location.isValid() && gps.location.age() < 5000) {
         // Use absolute lat/lon values; N/S E/W appended as in original format
         double lat = gps.location.lat();
@@ -434,9 +442,17 @@ static void sendGpsDD() {
                  lon, ew,
                  hdop);
     } else {
-        // No fix: return invalid format; Acsip parser returns isValid=false
+        // No position fix — still include valid time and satellite count
+        // so ESP32 can display time/sats without needing a raw_dump
+        uint16_t yr = gps.date.isValid() ? gps.date.year() : 0;
+        uint8_t  mo = gps.date.isValid() ? gps.date.month() : 0;
+        uint8_t  dy = gps.date.isValid() ? gps.date.day() : 0;
+        uint8_t  hh = gps.time.isValid() ? gps.time.hour() : 0;
+        uint8_t  mm = gps.time.isValid() ? gps.time.minute() : 0;
+        uint8_t  ss = gps.time.isValid() ? gps.time.second() : 0;
         snprintf(buf, sizeof(buf),
-                 "DD UTC( 0/0/0 0:0:0 ) LAT( 0.000000 N ) LONG( 0.000000 E ) POSITIONING( 0.0s )");
+                 "DD UTC( %u/%u/%u %u:%u:%u ) LAT( 0.000000 N ) LONG( 0.000000 E ) POSITIONING( 0.0s )",
+                 yr, mo, dy, hh, mm, ss);
     }
     // Response frame: \n\r>> <buf>\n
     HostSerial.print("\n\r>> ");
