@@ -1,0 +1,976 @@
+// TTGO T-Watch 2019 Firmware
+// Displays: time, GPS coordinates, satellite count, battery status,
+//           RS41 radiosonde bearing/elevation (when FSK active)
+// Serial terminal for status and commands
+
+#include <LilyGoWatch.h>
+#include <acsip.h>
+#include <math.h>
+
+// ─── Hardware objects ────────────────────────────────────────────────────────
+TTGOClass        *watch     = nullptr;
+TFT_eSPI         *tft       = nullptr;
+AXP20X_Class     *power     = nullptr;
+PCF8563_Class    *rtc       = nullptr;
+
+HardwareSerial   *gpsSerial = nullptr;
+Acsip             s7xg;
+
+// ─── State ──────────────────────────────────────────────────────────────────
+struct {
+    double   lat          = 0.0;
+    double   lon          = 0.0;
+    bool     hasFix       = false;
+    uint16_t year         = 0;
+    uint8_t  month        = 0, day    = 0;
+    uint8_t  hour         = 0, minute = 0, second = 0;
+    int8_t   satellites   = -1;   // -1 = unknown
+    float    battVoltage  = 0.0;
+    bool     gpsOk        = false;
+    bool     s7xgDetected = false;
+    char     fwVersion[32]= {0};
+} state;
+
+// ─── RS41 / Sonde state ──────────────────────────────────────────────────────
+// RS41 descramble mask (64-byte repeating LFSR)
+static const uint8_t RS41_MASK[64] = {
+    0x96, 0x83, 0x3E, 0x51, 0xB1, 0x49, 0x08, 0x98,
+    0x32, 0x05, 0x59, 0x0E, 0xF9, 0x44, 0xC6, 0x26,
+    0x21, 0x60, 0xC2, 0xEA, 0x79, 0x5D, 0x6D, 0xA1,
+    0x54, 0x69, 0x47, 0x0C, 0xDC, 0xE8, 0x5C, 0xF1,
+    0xF7, 0x76, 0x82, 0x7F, 0x07, 0x99, 0xA2, 0x2C,
+    0x93, 0x7C, 0x30, 0x63, 0xF5, 0x10, 0x2E, 0x61,
+    0xD0, 0xBC, 0xB4, 0xB6, 0x06, 0xAA, 0xF4, 0x23,
+    0x78, 0x6E, 0x3B, 0xAE, 0xBF, 0x7B, 0x4C, 0xC1
+};
+
+struct SondeState {
+    bool   active      = false;   // FSK receive running
+    bool   hasFix      = false;   // last decoded frame valid
+    float  freqMHz     = 403.0f;
+    char   id[10]      = {0};     // sonde serial (8 chars + null)
+    double lat         = 0.0;
+    double lon         = 0.0;
+    float  alt         = 0.0;     // metres
+    int    sats        = 0;
+    float  temp        = -999.0f; // °C, -999 = not available
+    float  bearing     = 0.0f;   // degrees (watch→sonde)
+    float  elevation   = 0.0f;   // degrees above horizon
+    float  distKm      = 0.0f;   // slant distance km
+    int16_t rssi       = 0;       // last frame RSSI dBm
+    uint32_t lastFrame = 0;       // millis() of last good frame
+} sonde;
+
+// ─── Timing ─────────────────────────────────────────────────────────────────
+uint32_t lastTimeDraw  = 0;
+uint32_t lastGpsPoll   = 0;
+uint32_t lastBattPoll  = 0;
+uint32_t lastSerialOut = 0;
+uint32_t lastSondeDraw = 0;
+
+// ─── Display helpers ─────────────────────────────────────────────────────────
+// Colour palette
+#define C_BG       TFT_BLACK
+#define C_TIME     TFT_WHITE
+#define C_DATE     0x8410          // grey
+#define C_GPS_OK   TFT_GREEN
+#define C_GPS_NO   TFT_RED
+#define C_BATT     0xFDA0          // orange/amber
+#define C_LABEL    0x7BEF          // light grey
+#define C_BORDER   0x39E7          // dark grey
+#define C_ACCENT   0x07FF          // cyan
+#define C_SONDE    0xFFE0          // yellow for sonde data
+
+// Display section Y boundaries
+#define Y_TIME_TOP   4
+#define Y_DATE       57
+#define Y_LINE1      75     // hline below time/date
+#define Y_GPS_TOP    76
+#define Y_LINE2      141    // hline below GPS
+#define Y_SONDE_TOP  142
+#define Y_LINE3      206    // hline below sonde
+#define Y_BATT_TOP   207
+
+// Draw a horizontal divider line
+static void hline(int y) {
+    tft->drawFastHLine(0, y, 240, C_BORDER);
+}
+
+// Draw a right-justified string; returns x used
+static void drawRight(const char *str, int x, int y, uint8_t font, uint16_t color) {
+    tft->setTextColor(color, C_BG);
+    tft->setTextFont(font);
+    int16_t w = tft->textWidth(str, font);
+    tft->setCursor(x - w, y);
+    tft->print(str);
+}
+
+// Draw a label+value pair on the same line
+static void drawKV(int x, int y, const char *label, const char *value,
+                   uint16_t vc = C_TIME) {
+    tft->setTextColor(C_LABEL, C_BG);
+    tft->setTextFont(2);
+    tft->setCursor(x, y);
+    tft->print(label);
+    tft->setTextColor(vc, C_BG);
+    tft->print(value);
+}
+
+// Clear a rectangular region to background
+static void clearRect(int x, int y, int w, int h) {
+    tft->fillRect(x, y, w, h, C_BG);
+}
+
+// ─── Full screen layout ───────────────────────────────────────────────────────
+static void drawStaticLayout() {
+    tft->fillScreen(C_BG);
+
+    hline(Y_LINE1);
+    hline(Y_LINE2);
+    hline(Y_LINE3);
+
+    // Section labels
+    tft->setTextFont(1);
+    tft->setTextColor(C_LABEL, C_BG);
+    tft->setCursor(4, Y_GPS_TOP);    tft->print("GPS");
+    tft->setCursor(4, Y_SONDE_TOP);  tft->print("SONDE");
+    tft->setCursor(4, Y_BATT_TOP);   tft->print("BATTERY");
+}
+
+// ─── Update sections ──────────────────────────────────────────────────────────
+static void updateTimeSection() {
+    RTC_Date d = rtc->getDateTime();
+    static const char *dow[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+
+    char timeBuf[16], dateBuf[24];
+    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d", d.hour, d.minute, d.second);
+
+    // Day-of-week via Tomohiko Sakamoto's algorithm
+    int y = d.year, m = d.month, day = d.day;
+    static int t[] = {0,3,2,5,0,3,5,1,4,6,2,4};
+    if (m < 3) y--;
+    int wday = (y + y/4 - y/100 + y/400 + t[m-1] + day) % 7;
+    snprintf(dateBuf, sizeof(dateBuf), "%s %02d/%02d/%04d",
+             dow[wday], day, d.month, d.year);
+
+    // Big time — font 7 is 48px tall, starts at y=4, ends ~y=52
+    clearRect(0, 4, 240, 50);
+    tft->setTextColor(C_TIME, C_BG);
+    tft->setTextFont(7);
+    int16_t tw = tft->textWidth(timeBuf, 7);
+    tft->setCursor((240 - tw) / 2, 4);
+    tft->print(timeBuf);
+
+    // Date just below the time
+    clearRect(0, 56, 240, 18);
+    tft->setTextFont(2);
+    tft->setTextColor(C_DATE, C_BG);
+    int16_t dw = tft->textWidth(dateBuf, 2);
+    tft->setCursor((240 - dw) / 2, 57);
+    tft->print(dateBuf);
+}
+
+static void updateGpsSection() {
+    clearRect(0, Y_GPS_TOP + 10, 240, Y_LINE2 - Y_GPS_TOP - 10);
+
+    if (!state.s7xgDetected) {
+        tft->setTextFont(2);
+        tft->setTextColor(C_GPS_NO, C_BG);
+        tft->setCursor(4, Y_GPS_TOP + 12);
+        tft->print("S7XG not detected");
+        return;
+    }
+
+    char buf[40];
+    int y = Y_GPS_TOP + 10;
+
+    if (state.hasFix) {
+        snprintf(buf, sizeof(buf), "%.6f %s",
+                 state.lat >= 0 ? state.lat : -state.lat,
+                 state.lat >= 0 ? "N" : "S");
+        drawKV(4, y,      "LAT: ", buf, C_GPS_OK);
+
+        snprintf(buf, sizeof(buf), "%.6f %s",
+                 state.lon >= 0 ? state.lon : -state.lon,
+                 state.lon >= 0 ? "E" : "W");
+        drawKV(4, y + 16, "LON: ", buf, C_GPS_OK);
+    } else {
+        tft->setTextFont(2);
+        tft->setTextColor(C_GPS_NO, C_BG);
+        tft->setCursor(4, y);
+        tft->print("Searching for fix...");
+        tft->setCursor(4, y + 16);
+        tft->print("(may take a few minutes)");
+    }
+
+    snprintf(buf, sizeof(buf), state.satellites >= 0 ? "%d" : "--",
+             state.satellites);
+    drawKV(4, y + 32, "Sats: ", buf, state.hasFix ? C_GPS_OK : C_GPS_NO);
+
+    snprintf(buf, sizeof(buf), "%s", state.hasFix ? "FIX OK" : "NO FIX");
+    tft->setTextColor(state.hasFix ? C_GPS_OK : C_GPS_NO, C_BG);
+    tft->setTextFont(2);
+    int16_t sw = tft->textWidth(buf, 2);
+    tft->setCursor(240 - sw - 4, y + 32);
+    tft->print(buf);
+}
+
+static void updateBattSection() {
+    clearRect(0, Y_BATT_TOP + 10, 240, 240 - Y_BATT_TOP - 10);
+
+    state.battVoltage = power->getBattVoltage() / 1000.0f;
+    bool charging     = power->isChargingIRQ();
+    float pct         = ((state.battVoltage - 3.2f) / (4.2f - 3.2f)) * 100.0f;
+    if (pct > 100.0f) pct = 100.0f;
+    if (pct < 0.0f)   pct = 0.0f;
+
+    char buf[32];
+    int y = Y_BATT_TOP + 10;
+    snprintf(buf, sizeof(buf), "%.2fV", state.battVoltage);
+    drawKV(4, y, "Volt: ", buf, C_BATT);
+
+    snprintf(buf, sizeof(buf), "%.0f%%", pct);
+    drawKV(4, y + 16, "Chg:  ", buf, C_BATT);
+
+    if (charging) {
+        tft->setTextColor(C_GPS_OK, C_BG);
+        tft->setTextFont(2);
+        int16_t sw = tft->textWidth("[CHARGING]", 2);
+        tft->setCursor(240 - sw - 4, y + 16);
+        tft->print("[CHARGING]");
+    }
+
+    // Battery bar
+    int barW = 80, barH = 10, barX = 154, barY = y + 1;
+    int fillW = (int)(barW * pct / 100.0f);
+    tft->drawRect(barX, barY, barW, barH, C_LABEL);
+    tft->fillRect(barX + 1, barY + 1, barW - 2, barH - 2, C_BG);
+    uint16_t barColor = (pct > 50) ? C_GPS_OK : (pct > 20) ? C_BATT : C_GPS_NO;
+    if (fillW > 2) tft->fillRect(barX + 1, barY + 1, fillW - 2, barH - 2, barColor);
+}
+
+// ─── Bearing / elevation helpers ─────────────────────────────────────────────
+static const float DEG2RAD = M_PI / 180.0f;
+static const float RAD2DEG = 180.0f / M_PI;
+static const float EARTH_R = 6371.0f;  // km
+
+// Haversine great-circle distance in km
+static float haversineKm(double lat1, double lon1, double lat2, double lon2) {
+    double dLat = (lat2 - lat1) * DEG2RAD;
+    double dLon = (lon2 - lon1) * DEG2RAD;
+    double a = sin(dLat / 2) * sin(dLat / 2) +
+               cos(lat1 * DEG2RAD) * cos(lat2 * DEG2RAD) *
+               sin(dLon / 2) * sin(dLon / 2);
+    return (float)(EARTH_R * 2.0 * atan2(sqrt(a), sqrt(1 - a)));
+}
+
+// Forward bearing from (lat1,lon1) to (lat2,lon2) in degrees [0,360)
+static float bearingDeg(double lat1, double lon1, double lat2, double lon2) {
+    double dLon = (lon2 - lon1) * DEG2RAD;
+    double y = sin(dLon) * cos(lat2 * DEG2RAD);
+    double x = cos(lat1 * DEG2RAD) * sin(lat2 * DEG2RAD) -
+               sin(lat1 * DEG2RAD) * cos(lat2 * DEG2RAD) * cos(dLon);
+    float b = (float)(atan2(y, x) * RAD2DEG);
+    return fmod(b + 360.0f, 360.0f);
+}
+
+// Elevation angle in degrees given horizontal distance (km) and height diff (m)
+static float elevationDeg(float horizKm, float altDiffM) {
+    if (horizKm < 0.01f) return 90.0f;
+    return atan2f(altDiffM / 1000.0f, horizKm) * RAD2DEG;
+}
+
+// Direction arrow character for 8 compass points
+static const char *bearingArrow(float b) {
+    // N=0, NE=45, E=90, SE=135, S=180, SW=225, W=270, NW=315
+    static const char *arrows[] = {"^", "'/", ">", "\\.", "v", "`\\", "<", "/'"}; // approximate
+    static const char *dirs[]   = {" N", "NE", " E", "SE", " S", "SW", " W", "NW"};
+    int idx = (int)((b + 22.5f) / 45.0f) % 8;
+    return dirs[idx];
+}
+
+// ─── Sonde display section ────────────────────────────────────────────────────
+static void updateSondeSection() {
+    int y0 = Y_SONDE_TOP + 10;
+    clearRect(0, y0, 240, Y_LINE3 - y0);
+
+    if (!sonde.active) {
+        tft->setTextFont(2);
+        tft->setTextColor(C_LABEL, C_BG);
+        tft->setCursor(4, y0);
+        tft->print("FSK off  (fskstart <MHz>)");
+        return;
+    }
+
+    tft->setTextFont(2);
+
+    // Line 1: freq + sonde ID (or "searching")
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%.3f MHz  %s",
+             sonde.freqMHz,
+             sonde.id[0] ? sonde.id : "searching...");
+    tft->setTextColor(sonde.hasFix ? C_SONDE : C_ACCENT, C_BG);
+    tft->setCursor(4, y0);
+    tft->print(buf);
+
+    if (!sonde.hasFix) {
+        tft->setTextColor(C_LABEL, C_BG);
+        tft->setCursor(4, y0 + 16);
+        tft->print("No sonde decoded yet");
+        return;
+    }
+
+    // Line 2: bearing and elevation
+    float horizKm = haversineKm(state.lat, state.lon, sonde.lat, sonde.lon);
+    float altDiff = sonde.alt - 0.0f;  // watch altitude unknown; use sonde alt as elevation ref
+    // If watch has GPS fix, calculate properly
+    float elev = elevationDeg(horizKm, sonde.alt);  // approx (watch ~sea level)
+    float bear = bearingDeg(state.lat, state.lon, sonde.lat, sonde.lon);
+
+    sonde.bearing   = bear;
+    sonde.elevation = elev;
+    sonde.distKm    = sqrtf(horizKm * horizKm + (sonde.alt / 1000.0f) * (sonde.alt / 1000.0f));
+
+    snprintf(buf, sizeof(buf), "%s %.0f\xB0  Elev %.1f\xB0",
+             bearingArrow(bear), bear, elev);
+    tft->setTextColor(C_SONDE, C_BG);
+    tft->setCursor(4, y0 + 16);
+    tft->print(buf);
+
+    // Line 3: distance and altitude
+    snprintf(buf, sizeof(buf), "D:%.1fkm  Alt:%.0fm  Sv:%d",
+             sonde.distKm, sonde.alt, sonde.sats);
+    tft->setTextColor(C_SONDE, C_BG);
+    tft->setCursor(4, y0 + 32);
+    tft->print(buf);
+
+    // Line 4: RSSI + temp (if available)
+    if (sonde.temp > -998.0f) {
+        snprintf(buf, sizeof(buf), "RSSI:%ddBm  T:%.1f\xB0" "C",
+                 sonde.rssi, sonde.temp);
+    } else {
+        snprintf(buf, sizeof(buf), "RSSI:%ddBm", sonde.rssi);
+    }
+    tft->setTextColor(C_LABEL, C_BG);
+    tft->setCursor(4, y0 + 48);
+    tft->print(buf);
+}
+
+// ─── RS41 frame decoder ──────────────────────────────────────────────────────
+// Called when ESP32 receives ">> rs41_rx <624_hex_chars> <rssi>" from STM32.
+// Unmarshals hex, XOR-descrambles, finds and parses subframe blocks.
+
+// RS41 subframe block IDs we care about
+#define RS41_BLOCK_STATUS  0x79   // sonde serial, frame number
+#define RS41_BLOCK_GPS     0x7B   // ECEF position (int32 × 0.01 m), velocity, sats
+#define RS41_BLOCK_PTU     0x7A   // MEAS block: pressure/temp/humidity raw ADC
+
+// CRC-16/CCITT-FALSE helper (used to validate each subframe block)
+static uint16_t crc16(const uint8_t *data, uint16_t len) {
+    uint16_t crc = 0xFFFF;
+    for (uint16_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+    }
+    return crc;
+}
+
+static float readFloat4(const uint8_t *p) { float f; memcpy(&f, p, 4); return f; }
+
+// ECEF Cartesian (meters) → WGS-84 geodetic (degrees + meters altitude).
+// Uses iterative Bowring method; converges in ≤ 10 iterations.
+static void ecefToLLA(double x, double y, double z, float *lat, float *lon, float *alt) {
+    const double a  = 6378137.0;           // WGS-84 semi-major axis (m)
+    const double e2 = 6.6943799901413e-3;  // WGS-84 first eccentricity squared
+    double p   = sqrt(x * x + y * y);
+    double lonR = atan2(y, x);
+    double latR = atan2(z, p * (1.0 - e2));  // initial approximation
+    for (int i = 0; i < 10; i++) {
+        double N  = a / sqrt(1.0 - e2 * sin(latR) * sin(latR));
+        double lN = atan2(z + e2 * N * sin(latR), p);
+        if (fabs(lN - latR) < 1e-12) { latR = lN; break; }
+        latR = lN;
+    }
+    double N = a / sqrt(1.0 - e2 * sin(latR) * sin(latR));
+    *lat = (float)(latR * 180.0 / M_PI);
+    *lon = (float)(lonR * 180.0 / M_PI);
+    *alt = (float)(p / cos(latR) - N);
+}
+
+// Parse a single subframe block starting at buf[offset].
+// Returns bytes consumed (header+data+crc), or 1 on error (skip one byte).
+static int parseBlock(const uint8_t *buf, int offset, int totalLen) {
+    if (offset + 4 > totalLen) return 0;
+    uint8_t blockId  = buf[offset];
+    uint8_t blockLen = buf[offset + 1];
+    if (blockLen == 0 || offset + 2 + blockLen + 2 > totalLen) return 1;
+
+    const uint8_t *data = buf + offset + 2;
+    uint16_t expectedCRC = (uint16_t)buf[offset + 2 + blockLen] |
+                           ((uint16_t)buf[offset + 2 + blockLen + 1] << 8);
+    uint16_t calcCRC = crc16(data, blockLen);  // CRC covers data bytes only (not id/len header)
+    if (calcCRC != expectedCRC) return 2 + blockLen + 2;  // skip bad block
+
+    switch (blockId) {
+        case RS41_BLOCK_STATUS:
+            if (blockLen >= 10) {
+                // bytes 0-1: frame number (uint16 LE); bytes 2-9: sonde ID (8 ASCII chars)
+                char tmp[9] = {0};
+                memcpy(tmp, data + 2, 8);
+                tmp[8] = '\0';
+                strncpy(sonde.id, tmp, sizeof(sonde.id) - 1);
+            }
+            break;
+        case RS41_BLOCK_GPS:
+            // ECEF x,y,z as int32 × 0.01 m, then velocity (int16 × 0.01 m/s), then sats at [18]
+            if (blockLen >= 21) {
+                auto rd32 = [&](int off) -> int32_t {
+                    return (int32_t)data[off]       | ((int32_t)data[off+1] << 8) |
+                           ((int32_t)data[off+2] << 16) | ((int32_t)data[off+3] << 24);
+                };
+                float lat, lon, alt;
+                ecefToLLA(rd32(0) * 0.01, rd32(4) * 0.01, rd32(8) * 0.01, &lat, &lon, &alt);
+                sonde.lat  = lat;
+                sonde.lon  = lon;
+                sonde.alt  = alt;
+                sonde.sats = data[18];
+                sonde.hasFix = (sonde.alt > -1000.0f && sonde.sats > 0);
+            }
+            break;
+        case RS41_BLOCK_PTU:
+            if (blockLen >= 6) {
+                int32_t rawT = (int32_t)data[3] | ((int32_t)data[4] << 8) | ((int32_t)data[5] << 16);
+                if (rawT & 0x800000) rawT |= 0xFF000000;
+                sonde.temp = rawT / 100.0f;
+            }
+            break;
+    }
+    return 2 + blockLen + 2;
+}
+
+static bool decodeRS41Frame(const uint8_t *raw, int16_t rssi) {
+    uint8_t frame[312];
+    // Bytes 0..47: RS Reed-Solomon parity; byte 48 is the RS41 frame type (0x0F).
+    // Data blocks start at byte 49. XOR mask covers the full frame from byte 0;
+    // received payload starts at logical frame byte 8 (after sync consumed by SX1278),
+    // so payload byte i uses mask[(i + 8) & 63].
+    for (int i = 0; i < 312; i++) frame[i] = raw[i] ^ RS41_MASK[(i + 8) & 63];
+    sonde.rssi      = rssi;
+    sonde.lastFrame = millis();
+    int offset = 49, iter = 0;
+    while (offset < 312 && iter < 40) {
+        iter++;
+        if (frame[offset] == 0x00) { offset++; continue; }
+        int consumed = parseBlock(frame, offset, 312);
+        if (consumed <= 0) break;
+        offset += consumed;
+    }
+    return sonde.hasFix;
+}
+
+static void handleRS41Line(const String &line) {
+    // line: "rs41_rx <624 hex> <rssi>"
+    int hexStart = line.indexOf(' ') + 1;
+    int hexEnd   = line.lastIndexOf(' ');
+    if (hexStart < 1 || hexEnd <= hexStart || (hexEnd - hexStart) < 624) return;
+    int16_t rssi = (int16_t)line.substring(hexEnd + 1).toInt();
+    uint8_t raw[312];
+    for (int i = 0; i < 312; i++) {
+        char hi = line.charAt(hexStart + i * 2);
+        char lo = line.charAt(hexStart + i * 2 + 1);
+        raw[i]  = (uint8_t)(
+            ((isdigit(hi) ? hi - '0' : (int)(toupper(hi) - 'A' + 10)) << 4) |
+             (isdigit(lo) ? lo - '0' : (int)(toupper(lo) - 'A' + 10)));
+    }
+    bool ok = decodeRS41Frame(raw, rssi);
+    Serial.printf("[RS41] id=%-8s RSSI:%ddBm  %s  lat=%.4f lon=%.4f alt=%.0fm sats=%d T=%.1f°C\n",
+                  sonde.id[0] ? sonde.id : "?",
+                  rssi, ok ? "FIX" : "no-fix",
+                  sonde.lat, sonde.lon, sonde.alt, sonde.sats, sonde.temp);
+    lastSondeDraw = 0;
+}
+
+static void pollS7XGUnsolicited() {
+    static String unsolBuf;
+    if (!gpsSerial) return;
+    while (gpsSerial->available()) {
+        char c = (char)gpsSerial->read();
+        if (c == '\n') {
+            unsolBuf.trim();
+            // STM32 sends "\n\r>> rs41_rx ..." so after trim the buffer starts with ">> rs41_rx"
+            if (unsolBuf.startsWith(">> rs41_rx "))
+                handleRS41Line(unsolBuf.substring(3));  // strip ">> " to get "rs41_rx ..."
+            else if (unsolBuf.startsWith("rs41_rx "))
+                handleRS41Line(unsolBuf);
+            unsolBuf = "";
+        } else if (c != '\r') {
+            unsolBuf += c;
+            if (unsolBuf.length() > 900) unsolBuf = "";
+        }
+    }
+}
+
+// ─── S7XG / GPS ──────────────────────────────────────────────────────────────
+static bool initS7XG() {
+    watch->enableLDO4();
+    delay(200);
+    watch->enableLDO3();
+    delay(200);
+
+    gpsSerial = new HardwareSerial(1);
+    gpsSerial->begin(115200, SERIAL_8N1, GPS_RX, GPS_TX);
+
+    Serial.println("[S7XG] Calling s7xg.begin()...");
+    if (!s7xg.begin(*gpsSerial)) {
+        Serial.println("[S7XG] Init FAILED – module not responding");
+        return false;
+    }
+
+    // Read module info (Acsip methods share an internal buffer, copy each result)
+    char fwBuf[32] = {0}, hwBuf[32] = {0}, uuidBuf[48] = {0};
+    const char *ver = s7xg.getVersion();
+    strncpy(fwBuf,   ver ? ver : "?", sizeof(fwBuf) - 1);
+    strncpy(state.fwVersion, fwBuf, sizeof(state.fwVersion) - 1);
+    const char *hw = s7xg.getHardWareVer();
+    strncpy(hwBuf,   hw  ? hw  : "?", sizeof(hwBuf)  - 1);
+    const char *uuid = s7xg.getUUID();
+    strncpy(uuidBuf, uuid ? uuid : "?", sizeof(uuidBuf) - 1);
+    Serial.printf("[S7XG] FW: %s  HW: %s  UUID: %s\n", fwBuf, hwBuf, uuidBuf);
+
+    // Configure GPS
+    s7xg.setLevelShift(true);
+    s7xg.gpsReset();
+    delay(100);
+    s7xg.setStart(S7XG_GPS_START_HOT);
+    s7xg.setSatelliteSystem(S7XG_SATELLITE_GPS_GLONASS);
+    s7xg.setPositioningCycle(1000);
+    s7xg.setMode(S7XG_GPS_MODE_MANUAL);
+
+    Serial.println("[S7XG] GPS started (hot start, GPS+GLONASS)");
+    return true;
+}
+
+// Try to get satellite count by sending a raw AT command between Acsip calls.
+// S7XG may support a custom command – we read any response containing a number.
+static int8_t querySatCount() {
+    if (!gpsSerial) return -1;
+
+    // Drain stale bytes
+    uint32_t drainEnd = millis() + 50;
+    while (millis() < drainEnd && gpsSerial->available()) gpsSerial->read();
+
+    // Ask the module for NMEA RMC (which may have satellite-count adjacent data)
+    // The S7XG "gps get_data raw" response is the most reliable data we can get;
+    // satellite count isn't in the standard response, so we return -1 here and
+    // let the GPS fix status serve as a proxy indicator.
+    // A future firmware update on the S7XG may expose this via "gps get_sats".
+    return -1;
+}
+
+static void pollGPS() {
+    if (!state.s7xgDetected) return;
+
+    GPSDataStruct data;
+    int ret = s7xg.getData(data, S7XG_GPS_DATA_DD);
+
+    if (ret == S7XG_OK && data.isValid) {
+        state.hasFix  = true;
+        state.lat     = data.dd.lat;
+        state.lon     = data.dd.lng;
+        state.year    = data.dd.datetime.year;
+        state.month   = data.dd.datetime.month;
+        state.day     = data.dd.datetime.day;
+        state.hour    = data.dd.datetime.hour;
+        state.minute  = data.dd.datetime.minute;
+        state.second  = data.dd.datetime.second;
+
+        // Sync RTC from GPS once per fix
+        rtc->setDateTime(state.year, state.month, state.day,
+                         state.hour, state.minute, state.second);
+
+        // Try satellite count (may return -1)
+        state.satellites = querySatCount();
+
+        Serial.printf("[GPS] Fix: %.6f, %.6f  UTC: %04d-%02d-%02d %02d:%02d:%02d\n",
+                      state.lat, state.lon,
+                      state.year, state.month, state.day,
+                      state.hour, state.minute, state.second);
+    } else {
+        state.hasFix     = false;
+        state.satellites = -1;
+        if (ret != S7XG_OK) {
+            Serial.printf("[GPS] No fix (ret=%d)\n", ret);
+        }
+    }
+}
+
+// ─── Serial terminal ─────────────────────────────────────────────────────────
+static void printSerialStatus() {
+    RTC_Date d = rtc->getDateTime();
+    float pct  = ((state.battVoltage - 3.2f) / (4.2f - 3.2f)) * 100.0f;
+    if (pct > 100.0f) pct = 100.0f;
+    if (pct < 0.0f)   pct = 0.0f;
+
+    Serial.println("------ T-Watch Status ------");
+    Serial.printf("  Time   : %04d-%02d-%02d %02d:%02d:%02d\n",
+                  d.year, d.month, d.day, d.hour, d.minute, d.second);
+    if (state.hasFix) {
+        Serial.printf("  GPS    : %.6f, %.6f  (fix OK)\n", state.lat, state.lon);
+    } else {
+        Serial.println("  GPS    : searching...");
+    }
+    if (state.satellites >= 0) {
+        Serial.printf("  Sats   : %d\n", state.satellites);
+    } else {
+        Serial.println("  Sats   : N/A");
+    }
+    Serial.printf("  Battery: %.3fV  %.0f%%  %s\n",
+                  state.battVoltage, pct,
+                  power->isChargingIRQ() ? "CHARGING" : "discharging");
+    Serial.printf("  S7XG   : %s  FW: %s\n",
+                  state.s7xgDetected ? "detected" : "NOT FOUND",
+                  state.fwVersion[0] ? state.fwVersion : "-");
+    Serial.println("----------------------------");
+}
+
+// Send a raw AT command to the S7XG and print the response
+static void s7xgRaw(const char *atCmd, uint32_t timeoutMs = 2000) {
+    if (!gpsSerial) { Serial.println("[RAW] gpsSerial not init"); return; }
+    // Drain stale input
+    while (gpsSerial->available()) gpsSerial->read();
+
+    Serial.printf("[S7XG >>] %s\n", atCmd);
+    gpsSerial->println(atCmd);
+
+    uint32_t deadline = millis() + timeoutMs;
+    String resp = "";
+    while (millis() < deadline) {
+        while (gpsSerial->available()) {
+            char c = (char)gpsSerial->read();
+            resp += c;
+            // The S7XG prompt is "\r\n>> " — stop once we see it
+            if (resp.endsWith("\r\n>> ")) {
+                resp = resp.substring(0, resp.length() - 5); // strip prompt
+                goto done;
+            }
+        }
+    }
+done:
+    resp.trim();
+    if (resp.length() == 0) resp = "(no response / timeout)";
+    Serial.printf("[S7XG <<] %s\n", resp.c_str());
+}
+
+static void handleSerialCommand(const String &cmd) {
+    if (cmd == "status" || cmd == "s") {
+        printSerialStatus();
+    } else if (cmd == "gpsreset") {
+        Serial.println("[CMD] Resetting GPS...");
+        s7xg.gpsReset();
+        delay(500);
+        s7xg.setStart(S7XG_GPS_START_COLD);
+        state.hasFix = false;
+        Serial.println("[CMD] GPS cold-started");
+    } else if (cmd == "reboot") {
+        Serial.println("[CMD] Rebooting...");
+        delay(200);
+        ESP.restart();
+    } else if (cmd.startsWith("time ")) {
+        int hh, mm, ss;
+        if (sscanf(cmd.c_str() + 5, "%d:%d:%d", &hh, &mm, &ss) == 3) {
+            RTC_Date d = rtc->getDateTime();
+            rtc->setDateTime(d.year, d.month, d.day, hh, mm, ss);
+            Serial.printf("[CMD] Time set to %02d:%02d:%02d\n", hh, mm, ss);
+        } else {
+            Serial.println("[CMD] Usage: time HH:MM:SS");
+        }
+    } else if (cmd.startsWith("date ")) {
+        int yr, mo, dy;
+        if (sscanf(cmd.c_str() + 5, "%d-%d-%d", &yr, &mo, &dy) == 3) {
+            RTC_Date d = rtc->getDateTime();
+            rtc->setDateTime(yr, mo, dy, d.hour, d.minute, d.second);
+            Serial.printf("[CMD] Date set to %04d-%02d-%02d\n", yr, mo, dy);
+        } else {
+            Serial.println("[CMD] Usage: date YYYY-MM-DD");
+        }
+    } else if (cmd.startsWith("raw ")) {
+        // Forward raw AT command to S7XG and print response
+        s7xgRaw(cmd.c_str() + 4);
+    } else if (cmd == "coldbridge") {
+        // Power-cycle S7XG via AXP202 LDO4, then raw bridge — probes all commands before GPS starts
+        if (!gpsSerial) { Serial.println("[COLDBRIDGE] gpsSerial not init"); return; }
+        Serial.println("[COLDBRIDGE] Power-cycling S7XG via LDO3+LDO4...");
+        power->setPowerOutPut(AXP202_LDO4, AXP202_OFF);
+        power->setPowerOutPut(AXP202_LDO3, AXP202_OFF);
+        delay(1500);  // ensure module fully loses power
+        power->setPowerOutPut(AXP202_LDO4, AXP202_ON);
+        power->setLDO4Voltage(AXP202_LDO4_1800MV);
+        power->setLDO3Mode(1);
+        power->setPowerOutPut(AXP202_LDO3, AXP202_ON);
+        delay(3000);  // wait for STM32 boot + settle
+        while (gpsSerial->available()) gpsSerial->read();
+        Serial.println("[COLDBRIDGE] S7XG booted fresh. Now in raw bridge mode (type 'exit' to leave).");
+        Serial.println("[COLDBRIDGE] GPS NOT started — all commands available. Try: sip get_ver, rf get_freq, etc.");
+
+        String bridgeBuf = "";
+        bool bridgeActive = true;
+        uint32_t lastActivity = millis();
+        while (bridgeActive) {
+            if (Serial.available()) {
+                char c = (char)Serial.read();
+                if (c == 0x03) { bridgeActive = false; break; }
+                bridgeBuf += c;
+                if (c == '\n' || c == '\r') {
+                    bridgeBuf.trim();
+                    if (bridgeBuf == "exit") { bridgeActive = false; }
+                    else if (bridgeBuf.length() > 0) { gpsSerial->println(bridgeBuf); }
+                    bridgeBuf = "";
+                    lastActivity = millis();
+                }
+            }
+            if (gpsSerial->available()) { Serial.write((char)gpsSerial->read()); lastActivity = millis(); }
+            if (millis() - lastActivity > 300000) bridgeActive = false;
+        }
+        // Re-init GPS
+        Serial.println("\n[COLDBRIDGE] Re-initializing S7XG GPS...");
+        state.s7xgDetected = initS7XG();
+        Serial.println("[COLDBRIDGE] Done.");
+
+    } else if (cmd == "bridge") {
+        // Full serial bridge to S7XG: pauses all library polling, passes bytes raw
+        // Exit with Ctrl-C (0x03) or type "exit" on a line by itself
+        if (!gpsSerial) { Serial.println("[BRIDGE] gpsSerial not init"); return; }
+        Serial.println("[BRIDGE] Entering raw S7XG bridge. Send 'exit' to leave.");
+        Serial.println("[BRIDGE] All library GPS polling suspended.");
+        // Stop GPS to make the module responsive to all commands
+        gpsSerial->println("gps set_mode off");
+        delay(500);
+        while (gpsSerial->available()) gpsSerial->read();
+
+        String bridgeBuf = "";
+        bool bridgeActive = true;
+        uint32_t lastActivity = millis();
+        while (bridgeActive) {
+            // USB → S7XG
+            if (Serial.available()) {
+                char c = (char)Serial.read();
+                if (c == 0x03) { bridgeActive = false; break; } // Ctrl-C
+                bridgeBuf += c;
+                if (c == '\n' || c == '\r') {
+                    bridgeBuf.trim();
+                    if (bridgeBuf == "exit") { bridgeActive = false; }
+                    else if (bridgeBuf.length() > 0) {
+                        gpsSerial->println(bridgeBuf);
+                    }
+                    bridgeBuf = "";
+                    lastActivity = millis();
+                }
+            }
+            // S7XG → USB
+            if (gpsSerial->available()) {
+                char c = (char)gpsSerial->read();
+                Serial.write(c);
+                lastActivity = millis();
+            }
+            // Idle timeout after 3 minutes
+            if (millis() - lastActivity > 180000) bridgeActive = false;
+        }
+        // Restart GPS
+        Serial.println("\n[BRIDGE] Exiting. Restarting GPS...");
+        s7xg.setLevelShift(true);
+        s7xg.setStart(S7XG_GPS_START_HOT);
+        s7xg.setSatelliteSystem(S7XG_SATELLITE_GPS_GLONASS);
+        s7xg.setPositioningCycle(1000);
+        s7xg.setMode(S7XG_GPS_MODE_MANUAL);
+        lastGpsPoll = millis();
+        Serial.println("[BRIDGE] GPS restarted.");
+    } else if (cmd == "help" || cmd == "h" || cmd == "?") {
+        Serial.println("Commands:");
+        Serial.println("  status / s          - print full status");
+        Serial.println("  gpsreset            - cold-restart GPS");
+        Serial.println("  time HH:MM:SS       - set RTC time");
+        Serial.println("  date YYYY-MM-DD     - set RTC date");
+        Serial.println("  reboot              - restart ESP32");
+        Serial.println("  fskstart [freq_MHz] - start RS41 FSK receive (e.g. fskstart 403.0)");
+        Serial.println("  fskstop             - stop FSK receive");
+        Serial.println("  txcarrier [freq_MHz]- transmit continuous carrier (e.g. txcarrier 403.0)");
+        Serial.println("  txstop              - stop carrier / FSK transmit");
+        Serial.println("  coldbridge          - power-cycle S7XG then raw bridge");
+        Serial.println("  bridge              - raw serial bridge to S7XG");
+        Serial.println("    e.g.  raw sip get_ver");
+        Serial.println("    e.g.  raw gps get_data dd");
+        Serial.println("    e.g.  raw rf set_freq 403000000");
+        Serial.println("    e.g.  raw rf rssi      (300 ms peak RSSI)");
+        Serial.println("    e.g.  raw rf rawmode   (continuous RX + RSSI snapshot)");
+    } else if (cmd.startsWith("fskstart")) {
+        float mhz = sonde.freqMHz;
+        if (cmd.length() > 9) mhz = cmd.substring(9).toFloat();
+        if (mhz < 137.0f || mhz > 525.0f) {
+            Serial.println("[FSK] Frequency out of range (137–525 MHz)");
+            return;
+        }
+        sonde.freqMHz = mhz;
+        sonde.active  = true;
+        sonde.hasFix  = false;
+        // Send command to STM32 firmware (new S7XG firmware handles it)
+        char atcmd[32];
+        snprintf(atcmd, sizeof(atcmd), "rf fsk_start %.0f", mhz * 1e6f);
+        s7xgRaw(atcmd, 3000);
+        Serial.printf("[FSK] Started at %.3f MHz\n", mhz);
+        lastSondeDraw = 0;
+    } else if (cmd == "fskstop") {
+        sonde.active = false;
+        s7xgRaw("rf fsk_stop", 2000);
+        Serial.println("[FSK] Stopped");
+        lastSondeDraw = 0;
+    } else if (cmd.startsWith("txcarrier")) {
+        float mhz = sonde.freqMHz;
+        if (cmd.length() > 10) mhz = cmd.substring(10).toFloat();
+        if (mhz < 137.0f || mhz > 525.0f) {
+            Serial.println("[TX] Frequency out of range (137–525 MHz)");
+            return;
+        }
+        sonde.freqMHz = mhz;
+        sonde.active  = false;
+        char atcmd[40];
+        snprintf(atcmd, sizeof(atcmd), "rf tx_carrier %.0f", mhz * 1e6f);
+        s7xgRaw(atcmd, 3000);
+        Serial.printf("[TX] Carrier on %.4f MHz — use 'txstop' to stop\n", mhz);
+    } else if (cmd == "txstop") {
+        sonde.active = false;
+        s7xgRaw("rf fsk_stop", 2000);
+        Serial.println("[TX] Carrier stopped");
+    } else if (cmd.length() > 0) {
+        Serial.printf("[CMD] Unknown: '%s'  (type 'help')\n", cmd.c_str());
+    }
+}
+
+static String serialBuf;
+
+static void readSerial() {
+    while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n' || c == '\r') {
+            serialBuf.trim();
+            if (serialBuf.length() > 0) {
+                handleSerialCommand(serialBuf);
+            }
+            serialBuf = "";
+        } else {
+            serialBuf += c;
+        }
+    }
+}
+
+// ─── setup / loop ─────────────────────────────────────────────────────────────
+void setup() {
+    Serial.begin(115200);
+    delay(200);
+    Serial.println("\n\n===== T-Watch 2019 Starting =====");
+
+    watch = TTGOClass::getWatch();
+    watch->begin();
+
+    tft   = watch->tft;
+    power = watch->power;
+    rtc   = watch->rtc;
+
+    // Backlight on (128 / 255)
+    watch->openBL();
+    watch->setBrightness(128);
+
+    Serial.println("[HW] Display, power, RTC initialised");
+
+    // Set a sane default time if RTC is not set (year 0 = uninitialised)
+    RTC_Date d = rtc->getDateTime();
+    if (d.year < 2020) {
+        rtc->setDateTime(2025, 1, 1, 0, 0, 0);
+        Serial.println("[RTC] Set to default 2025-01-01 00:00:00");
+    } else {
+        Serial.printf("[RTC] Time: %04d-%02d-%02d %02d:%02d:%02d\n",
+                      d.year, d.month, d.day, d.hour, d.minute, d.second);
+    }
+
+    // Draw initial display
+    drawStaticLayout();
+    updateTimeSection();
+
+    // Battery initial read
+    state.battVoltage = power->getBattVoltage() / 1000.0f;
+    updateBattSection();
+    updateSondeSection();
+
+    // Splash message while S7XG initialises
+    tft->setTextFont(2);
+    tft->setTextColor(C_ACCENT, C_BG);
+    tft->setCursor(4, Y_GPS_TOP + 10);
+    tft->print("Initialising S7XG...");
+
+    // Init S7XG
+    state.s7xgDetected = initS7XG();
+    if (!state.s7xgDetected) {
+        tft->setTextColor(C_GPS_NO, C_BG);
+        tft->setCursor(4, Y_GPS_TOP + 10);
+        tft->print("S7XG NOT FOUND      ");
+        Serial.println("[S7XG] Not found – GPS unavailable. Check wiring.");
+    }
+
+    updateGpsSection();
+
+    Serial.println("[READY] Serial terminal active. Type 'help' for commands.");
+    printSerialStatus();
+}
+
+void loop() {
+    uint32_t now = millis();
+
+    // ── Serial terminal ──────────────────────────────────────────────────────
+    readSerial();
+
+    // ── Unsolicited S7XG data (rs41_rx frames) ──────────────────────────────
+    if (sonde.active) pollS7XGUnsolicited();
+
+    // ── Time display (every 1 second) ────────────────────────────────────────
+    if (now - lastTimeDraw >= 1000) {
+        lastTimeDraw = now;
+        updateTimeSection();
+    }
+
+    // ── GPS poll (every 10 seconds) ──────────────────────────────────────────
+    if (state.s7xgDetected && !sonde.active && (now - lastGpsPoll >= 10000)) {
+        lastGpsPoll = now;
+        pollGPS();
+        updateGpsSection();
+    }
+    // When FSK active, still poll GPS but less often (Acsip and FSK share the UART)
+    if (state.s7xgDetected && sonde.active && (now - lastGpsPoll >= 30000)) {
+        lastGpsPoll = now;
+        pollGPS();
+        updateGpsSection();
+    }
+
+    // ── Sonde section refresh ─────────────────────────────────────────────────
+    if (now - lastSondeDraw >= 2000) {
+        lastSondeDraw = now;
+        updateSondeSection();
+        // Stale sonde fix: mark as no-fix after 120 seconds without a frame
+        if (sonde.hasFix && (now - sonde.lastFrame > 120000)) {
+            sonde.hasFix = false;
+        }
+    }
+
+    // ── Battery (every 30 seconds) ───────────────────────────────────────────
+    if (now - lastBattPoll >= 30000) {
+        lastBattPoll = now;
+        updateBattSection();
+    }
+
+    // ── Periodic serial status dump (every 60 seconds) ───────────────────────
+    if (now - lastSerialOut >= 60000) {
+        lastSerialOut = now;
+        printSerialStatus();
+    }
+
+    delay(10);
+}
