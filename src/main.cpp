@@ -236,22 +236,21 @@ static void updateBattSection() {
 
     char buf[32];
     int y = Y_BATT_TOP + 10;
-    snprintf(buf, sizeof(buf), "%.2fV", state.battVoltage);
-    drawKV(4, y, "Volt: ", buf, C_BATT);
 
-    snprintf(buf, sizeof(buf), "%.0f%%", pct);
-    drawKV(4, y + 16, "Chg:  ", buf, C_BATT);
+    // Voltage + percentage on one line
+    snprintf(buf, sizeof(buf), "%.2fV  %.0f%%", state.battVoltage, pct);
+    drawKV(4, y, "Batt: ", buf, C_BATT);
 
     if (charging) {
         tft->setTextColor(C_GPS_OK, C_BG);
         tft->setTextFont(2);
-        int16_t sw = tft->textWidth("[CHARGING]", 2);
-        tft->setCursor(240 - sw - 4, y + 16);
-        tft->print("[CHARGING]");
+        int16_t sw = tft->textWidth("[CHRG]", 2);
+        tft->setCursor(240 - sw - 4, y);
+        tft->print("[CHRG]");
     }
 
-    // Battery bar
-    int barW = 80, barH = 10, barX = 154, barY = y + 1;
+    // Battery bar on second line
+    int barW = 200, barH = 10, barX = 20, barY = y + 17;
     int fillW = (int)(barW * pct / 100.0f);
     tft->drawRect(barX, barY, barW, barH, C_LABEL);
     tft->fillRect(barX + 1, barY + 1, barW - 2, barH - 2, C_BG);
@@ -851,6 +850,21 @@ static void handleSerialCommand(const String &cmd) {
         sonde.active = false;
         s7xgRaw("rf fsk_stop", 2000);
         Serial.println("[TX] Carrier stopped");
+    } else if (cmd == "touchtest") {
+        Serial.println("[TOUCH] Polling for 5 seconds — touch the screen...");
+        uint32_t end = millis() + 5000;
+        int count = 0;
+        while (millis() < end) {
+            if (watch->touched()) {
+                int16_t tx, ty;
+                watch->getTouch(tx, ty);
+                Serial.printf("[TOUCH] x=%d y=%d\n", tx, ty);
+                count++;
+                delay(200);
+            }
+            delay(20);
+        }
+        Serial.printf("[TOUCH] %d events detected\n", count);
     } else if (cmd.length() > 0) {
         Serial.printf("[CMD] Unknown: '%s'  (type 'help')\n", cmd.c_str());
     }
@@ -1264,8 +1278,10 @@ void setup() {
     watch->power->enableIRQ(AXP202_PEK_SHORTPRESS_IRQ, true);
     watch->power->clearIRQ();
 
-    // ── Touch screen (already initialised by watch->begin()) ─────────────────
-    watch->touch->begin();
+    // ── Touch (already initialised by watch->begin(); just wake it up) ────────
+    watch->touchToMonitor();
+    Serial.printf("[TOUCH] FocalTech probe: %d touch point(s) at boot\n",
+                  watch->touch->getTouched());
 }
 
 void loop() {
@@ -1289,9 +1305,9 @@ void loop() {
 
     // ── Touch input (screen-specific) ────────────────────────────────────────
     static uint32_t lastTouch = 0;
-    if ((now - lastTouch) > 300 && watch->touch->getTouched() > 0) {
-        uint16_t tx, ty;
-        watch->touch->getPoint(tx, ty);
+    if ((now - lastTouch) > 300 && watch->touched()) {
+        int16_t tx, ty;
+        watch->getTouch(tx, ty);
         lastTouch = now;
         if (currentScreen == 1) handleTouchFreqScreen((int)tx, (int)ty);
     }
