@@ -61,6 +61,16 @@ struct SondeState {
     uint32_t lastFrame = 0;       // millis() of last good frame
 } sonde;
 
+// ─── Screen management ──────────────────────────────────────────────────────
+// Screen 0 = main (time/GPS/sonde overview/battery)
+// Screen 1 = FSK control (freq selector + start/stop)
+// Screen 2 = sonde detail (full data + compass)
+static uint8_t currentScreen = 0;
+static volatile bool btnPressedFlag = false;
+
+#define AXP202_INT_PIN  35
+void IRAM_ATTR btnISR() { btnPressedFlag = true; }
+
 // ─── Timing ─────────────────────────────────────────────────────────────────
 uint32_t lastTimeDraw  = 0;
 uint32_t lastGpsPoll   = 0;
@@ -863,6 +873,333 @@ static void readSerial() {
     }
 }
 
+// ─── Screen 1: FSK Control ──────────────────────────────────────────────────
+// 6 frequency-adjust touch buttons (3 cols × 2 rows) + 1 big START/STOP button
+struct FreqBtn { int x, y, w, h; float delta; const char *label; };
+static const FreqBtn FREQ_BTNS[6] = {
+    {  8, 62, 70, 40,  1.000f, "+1.0"  },
+    { 86, 62, 70, 40,  0.100f, "+0.1"  },
+    {164, 62, 70, 40,  0.010f, "+0.01" },
+    {  8,106, 70, 40, -1.000f, "-1.0"  },
+    { 86,106, 70, 40, -0.100f, "-0.1"  },
+    {164,106, 70, 40, -0.010f, "-0.01" },
+};
+#define FSK_BTN_X   12
+#define FSK_BTN_Y  155
+#define FSK_BTN_W  216
+#define FSK_BTN_H   52
+
+static void drawFreqBtn(const FreqBtn &b) {
+    tft->drawRoundRect(b.x, b.y, b.w, b.h, 5, C_BORDER);
+    tft->setTextFont(2);
+    int16_t tw = tft->textWidth(b.label, 2);
+    tft->setTextColor(C_TIME, C_BG);
+    tft->setCursor(b.x + (b.w - tw) / 2, b.y + 13);
+    tft->print(b.label);
+}
+
+static void drawFreqScreen(bool full) {
+    if (full) {
+        tft->fillScreen(C_BG);
+        // Title bar
+        tft->fillRect(0, 0, 240, 22, 0x0008);    // very dark blue header
+        tft->setTextFont(2);
+        tft->setTextColor(C_ACCENT, 0x0008);
+        tft->setCursor(60, 4);
+        tft->print("FSK CONTROL");
+        // Freq adjust buttons (static — only drawn on full redraw)
+        for (auto &b : FREQ_BTNS) drawFreqBtn(b);
+        tft->drawFastHLine(0, 150, 240, C_BORDER);
+    }
+
+    // ── Frequency value (changes with each tap) ───────────────────────────
+    clearRect(0, 23, 240, 36);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.3f MHz", sonde.freqMHz);
+    tft->setTextFont(4);
+    int16_t fw = tft->textWidth(buf, 4);
+    tft->setTextColor(C_TIME, C_BG);
+    tft->setCursor((240 - fw) / 2, 25);
+    tft->print(buf);
+
+    // ── START / STOP button ────────────────────────────────────────────────
+    bool active = sonde.active;
+    uint16_t btnFill = active ? 0xC800 : 0x03A0;  // dark red : dark green
+    uint16_t btnBord = active ? TFT_RED : C_GPS_OK;
+    tft->fillRoundRect(FSK_BTN_X, FSK_BTN_Y, FSK_BTN_W, FSK_BTN_H, 8, btnFill);
+    tft->drawRoundRect(FSK_BTN_X, FSK_BTN_Y, FSK_BTN_W, FSK_BTN_H, 8, btnBord);
+    tft->setTextFont(4);
+    const char *btnTxt = active ? "STOP RX" : "START RX";
+    int16_t lw = tft->textWidth(btnTxt, 4);
+    tft->setTextColor(TFT_WHITE, btnFill);
+    tft->setCursor((240 - lw) / 2, FSK_BTN_Y + 14);
+    tft->print(btnTxt);
+
+    // ── Status / RSSI line ─────────────────────────────────────────────────
+    clearRect(0, 213, 240, 27);
+    tft->setTextFont(1);
+    if (active) {
+        uint32_t ageSec = (millis() - sonde.lastFrame) / 1000;
+        char sbuf[48];
+        if (sonde.id[0])
+            snprintf(sbuf, sizeof(sbuf), "%s  RSSI:%ddBm  %lus ago",
+                     sonde.id, sonde.rssi, (unsigned long)ageSec);
+        else
+            snprintf(sbuf, sizeof(sbuf), "Searching...  RSSI:%ddBm", sonde.rssi);
+        tft->setTextColor(sonde.id[0] ? C_SONDE : C_LABEL, C_BG);
+        tft->setCursor(4, 217);
+        tft->print(sbuf);
+    } else {
+        tft->setTextColor(C_LABEL, C_BG);
+        tft->setCursor(4, 217);
+        tft->print("Press START RX to begin receiving");
+    }
+}
+
+static void handleTouchFreqScreen(int tx, int ty) {
+    // Frequency adjustment buttons
+    for (auto &b : FREQ_BTNS) {
+        if (tx >= b.x && tx < b.x + b.w && ty >= b.y && ty < b.y + b.h) {
+            sonde.freqMHz = roundf((sonde.freqMHz + b.delta) * 1000.0f) / 1000.0f;
+            if (sonde.freqMHz < 137.0f) sonde.freqMHz = 137.0f;
+            if (sonde.freqMHz > 525.0f) sonde.freqMHz = 525.0f;
+            drawFreqScreen(false);
+            return;
+        }
+    }
+    // START / STOP button
+    if (tx >= FSK_BTN_X && tx < FSK_BTN_X + FSK_BTN_W &&
+        ty >= FSK_BTN_Y && ty < FSK_BTN_Y + FSK_BTN_H) {
+        if (sonde.active) {
+            sonde.active = false;
+            s7xgRaw("rf fsk_stop", 2000);
+            Serial.println("[FSK] Stopped via touch");
+        } else {
+            sonde.active  = true;
+            sonde.hasFix  = false;
+            char atcmd[32];
+            snprintf(atcmd, sizeof(atcmd), "rf fsk_start %.0f", sonde.freqMHz * 1e6f);
+            s7xgRaw(atcmd, 3000);
+            Serial.printf("[FSK] Started at %.3f MHz via touch\n", sonde.freqMHz);
+            lastSondeDraw = 0;
+        }
+        drawFreqScreen(false);
+    }
+}
+
+// ─── Screen 2: Sonde Detail + Compass ───────────────────────────────────────
+// Compass centred at (cx,cy) with radius r, arrow pointing to bearing (°, 0=N CW)
+static void drawCompass(int cx, int cy, int r, float bearing) {
+    // Clear compass area
+    tft->fillRect(cx - r - 4, cy - r - 4, 2 * (r + 4), 2 * (r + 4), C_BG);
+    // Outer rings
+    tft->drawCircle(cx, cy, r,     C_BORDER);
+    tft->drawCircle(cx, cy, r - 1, 0x18E3);   // slightly lighter inner ring
+
+    // Cardinal ticks + labels
+    const struct { float ang; const char *lbl; uint16_t col; } cards[4] = {
+        {   0.0f, "N", C_GPS_NO  },
+        {  90.0f, "E", C_LABEL   },
+        { 180.0f, "S", C_LABEL   },
+        { 270.0f, "W", C_LABEL   },
+    };
+    for (auto &c : cards) {
+        float rad = c.ang * DEG2RAD;
+        float cs = sinf(rad), cc = cosf(rad);
+        // Outer tick
+        tft->drawLine(cx + (int)((r)   * cs), cy - (int)((r)   * cc),
+                      cx + (int)((r-6) * cs), cy - (int)((r-6) * cc), c.col);
+        // Label (font 1 = 6w×8h)
+        tft->setTextFont(1);
+        tft->setTextColor(c.col, C_BG);
+        tft->setCursor(cx + (int)((r-14) * cs) - 3, cy - (int)((r-14) * cc) - 4);
+        tft->print(c.lbl);
+    }
+    // Intercardinal small ticks
+    for (int i = 0; i < 8; i++) {
+        float rad = i * 45.0f * DEG2RAD;
+        tft->drawLine(cx + (int)(r * sinf(rad)),   cy - (int)(r * cosf(rad)),
+                      cx + (int)((r-4)*sinf(rad)), cy - (int)((r-4)*cosf(rad)), C_BORDER);
+    }
+
+    // Bearing needle: filled triangle (tip toward bearing, tail opposite)
+    float brad = bearing * DEG2RAD;
+    int   nlen = r - 16;  // needle length from centre
+    int   tail = 14;      // tail length from centre
+    int   hw   = 6;       // half-width at base
+
+    int tipX = cx + (int)(nlen * sinf(brad));
+    int tipY = cy - (int)(nlen * cosf(brad));
+    int baseX = cx - (int)(tail * sinf(brad));
+    int baseY = cy + (int)(tail * cosf(brad));
+    // Perpendicular wings at base
+    int w1x = baseX + (int)(hw * cosf(brad));
+    int w1y = baseY + (int)(hw * sinf(brad));
+    int w2x = baseX - (int)(hw * cosf(brad));
+    int w2y = baseY - (int)(hw * sinf(brad));
+
+    tft->fillTriangle(tipX, tipY, w1x, w1y, w2x, w2y, C_ACCENT);   // cyan needle
+    tft->fillTriangle(baseX - (int)(tail*0.5f*sinf(brad)), baseY + (int)(tail*0.5f*cosf(brad)),
+                      w1x, w1y, w2x, w2y, C_LABEL);                 // grey tail
+
+    // Centre dot
+    tft->fillCircle(cx, cy, 4, TFT_WHITE);
+    tft->fillCircle(cx, cy, 2, C_BG);
+}
+
+static void drawSondeScreen(bool full) {
+    if (full) tft->fillScreen(C_BG);
+
+    char buf[56];
+
+    // ── Header bar ────────────────────────────────────────────────────────────
+    if (full) {
+        tft->fillRect(0, 0, 240, 13, 0x0008);
+    }
+    tft->setTextFont(1);
+    clearRect(0, 0, 178, 13);
+    tft->setTextColor(C_SONDE, 0x0008);
+    if (sonde.id[0])
+        snprintf(buf, sizeof(buf), "SONDE: %s", sonde.id);
+    else if (sonde.active)
+        snprintf(buf, sizeof(buf), "SONDE: searching...");
+    else
+        snprintf(buf, sizeof(buf), "SONDE: RX inactive");
+    tft->setCursor(3, 3);
+    tft->print(buf);
+
+    clearRect(178, 0, 62, 13);
+    if (sonde.active) {
+        snprintf(buf, sizeof(buf), "%ddBm", sonde.rssi);
+        int16_t rw = tft->textWidth(buf, 1);
+        tft->setTextColor(C_LABEL, 0x0008);
+        tft->setCursor(237 - rw, 3);
+        tft->print(buf);
+    }
+
+    tft->drawFastHLine(0, 13, 240, C_BORDER);
+
+    if (!sonde.hasFix) {
+        // No data yet
+        if (full) {
+            clearRect(0, 15, 240, 93);
+            tft->setTextFont(2);
+            tft->setTextColor(C_LABEL, C_BG);
+            tft->setCursor(4, 22);
+            tft->print(sonde.active ? "Waiting for sonde GPS fix..." : "Start RX on screen 1");
+            tft->setCursor(4, 40);
+            snprintf(buf, sizeof(buf), "Freq: %.3f MHz", sonde.freqMHz);
+            tft->setTextColor(C_ACCENT, C_BG);
+            tft->print(buf);
+            // Compass placeholder
+            tft->drawFastHLine(0, 108, 240, C_BORDER);
+            tft->drawCircle(120, 174, 58, C_BORDER);
+            tft->setTextFont(2);
+            tft->setTextColor(C_LABEL, C_BG);
+            int16_t nw = tft->textWidth("No fix", 2);
+            tft->setCursor(120 - nw/2, 170);
+            tft->print("No fix");
+        }
+        return;
+    }
+
+    // ── Data rows (font 1 = 8px line height → 11px with gap) ─────────────────
+    int y = 15;
+    // Recompute bearing / dist / elev
+    float horizKm = haversineKm(state.lat, state.lon, sonde.lat, sonde.lon);
+    float bear    = bearingDeg(state.lat, state.lon, sonde.lat, sonde.lon);
+    float elev    = elevationDeg(horizKm, sonde.alt);
+    float slant   = sqrtf(horizKm * horizKm + (sonde.alt / 1000.0f) * (sonde.alt / 1000.0f));
+    sonde.bearing   = bear;
+    sonde.elevation = elev;
+    sonde.distKm    = slant;
+
+    clearRect(0, y, 240, 95);
+
+    tft->setTextFont(1);
+
+    // Lat
+    snprintf(buf, sizeof(buf), "Lat: %.5f %c",
+             sonde.lat  >= 0 ? sonde.lat  : -sonde.lat,  sonde.lat  >= 0 ? 'N' : 'S');
+    tft->setTextColor(C_GPS_OK, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
+
+    // Lon
+    snprintf(buf, sizeof(buf), "Lon: %.5f %c",
+             sonde.lon >= 0 ? sonde.lon : -sonde.lon, sonde.lon >= 0 ? 'E' : 'W');
+    tft->setTextColor(C_GPS_OK, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
+
+    // Alt + sats + freq
+    snprintf(buf, sizeof(buf), "Alt: %.0fm   Sv: %d   %.3f MHz",
+             sonde.alt, sonde.sats, sonde.freqMHz);
+    tft->setTextColor(C_SONDE, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
+
+    // Distance + bearing
+    snprintf(buf, sizeof(buf), "Dist: %.1f km   Brg: %.0f\xB0 %s",
+             slant, bear, bearingArrow(bear));
+    tft->setTextColor(C_ACCENT, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
+
+    // Elevation + RSSI
+    snprintf(buf, sizeof(buf), "Elev: %.1f\xB0   RSSI: %d dBm",
+             elev, sonde.rssi);
+    tft->setTextColor(C_ACCENT, C_BG); tft->setCursor(3, y); tft->print(buf); y += 11;
+
+    // Watch GPS fix status (relevant for bearing accuracy)
+    if (state.hasFix) {
+        snprintf(buf, sizeof(buf), "Watch: %.4f%c %.4f%c",
+                 state.lat >= 0 ? state.lat : -state.lat, state.lat >= 0 ? 'N' : 'S',
+                 state.lon >= 0 ? state.lon : -state.lon, state.lon >= 0 ? 'E' : 'W');
+        tft->setTextColor(C_LABEL, C_BG);
+    } else {
+        snprintf(buf, sizeof(buf), "Watch GPS: no fix (bearing may be wrong)");
+        tft->setTextColor(C_GPS_NO, C_BG);
+    }
+    tft->setCursor(3, y); tft->print(buf); y += 11;
+
+    tft->drawFastHLine(0, y + 1, 240, C_BORDER);
+
+    // ── Compass ───────────────────────────────────────────────────────────────
+    int compassY = y + 4;
+    int remaining = 240 - compassY;
+    int cr = min(remaining / 2 - 6, 68);
+    int cx = 120, cy2 = compassY + remaining / 2;
+    drawCompass(cx, cy2, cr, bear);
+
+    // Elevation wedge: small arc on compass circle indicating elevation angle
+    // Draw as a short line from centre upward scaled by elevation
+    {
+        float elevRad = elev * DEG2RAD;
+        int elevLen = (int)(cr * sinf(elevRad));  // projection of elevation
+        // Draw elevation indicator as colored arc segment text
+        tft->setTextFont(1);
+        tft->setTextColor(C_SONDE, C_BG);
+        snprintf(buf, sizeof(buf), "^%.0f\xB0", elev);
+        tft->setCursor(cx + cr + 5, cy2 - 4);
+        tft->print(buf);
+    }
+}
+
+// ─── Screen switcher ─────────────────────────────────────────────────────────
+// forward-declared since drawStaticLayout etc. are defined above
+static void switchScreen(uint8_t screen) {
+    currentScreen = screen;
+    switch (screen) {
+        case 0:
+            drawStaticLayout();
+            updateTimeSection();
+            updateGpsSection();
+            updateSondeSection();
+            updateBattSection();
+            break;
+        case 1:
+            drawFreqScreen(true);
+            break;
+        case 2:
+            drawSondeScreen(true);
+            break;
+    }
+    Serial.printf("[UI] Screen %d\n", screen);
+}
+
 // ─── setup / loop ─────────────────────────────────────────────────────────────
 void setup() {
     Serial.begin(115200);
@@ -920,6 +1257,15 @@ void setup() {
 
     Serial.println("[READY] Serial terminal active. Type 'help' for commands.");
     printSerialStatus();
+
+    // ── Button (AXP202 PEK) interrupt for screen cycling ─────────────────────
+    pinMode(AXP202_INT_PIN, INPUT_PULLUP);
+    attachInterrupt(AXP202_INT_PIN, btnISR, FALLING);
+    watch->power->enableIRQ(AXP202_PEK_SHORTPRESS_IRQ, true);
+    watch->power->clearIRQ();
+
+    // ── Touch screen (already initialised by watch->begin()) ─────────────────
+    watch->touch->begin();
 }
 
 void loop() {
@@ -931,39 +1277,66 @@ void loop() {
     // ── Unsolicited S7XG data (rs41_rx frames) ──────────────────────────────
     if (sonde.active) pollS7XGUnsolicited();
 
-    // ── Time display (every 1 second) ────────────────────────────────────────
-    if (now - lastTimeDraw >= 1000) {
-        lastTimeDraw = now;
-        updateTimeSection();
+    // ── Button: cycle screens ────────────────────────────────────────────────
+    if (btnPressedFlag) {
+        btnPressedFlag = false;
+        watch->power->readIRQ();
+        if (watch->power->isPEKShortPressIRQ()) {
+            switchScreen((currentScreen + 1) % 3);
+        }
+        watch->power->clearIRQ();
     }
 
-    // ── GPS poll (every 10 seconds) ──────────────────────────────────────────
-    if (state.s7xgDetected && !sonde.active && (now - lastGpsPoll >= 10000)) {
-        lastGpsPoll = now;
-        pollGPS();
-        updateGpsSection();
-    }
-    // When FSK active, still poll GPS but less often (Acsip and FSK share the UART)
-    if (state.s7xgDetected && sonde.active && (now - lastGpsPoll >= 30000)) {
-        lastGpsPoll = now;
-        pollGPS();
-        updateGpsSection();
+    // ── Touch input (screen-specific) ────────────────────────────────────────
+    static uint32_t lastTouch = 0;
+    if ((now - lastTouch) > 300 && watch->touch->getTouched() > 0) {
+        uint16_t tx, ty;
+        watch->touch->getPoint(tx, ty);
+        lastTouch = now;
+        if (currentScreen == 1) handleTouchFreqScreen((int)tx, (int)ty);
     }
 
-    // ── Sonde section refresh ─────────────────────────────────────────────────
-    if (now - lastSondeDraw >= 2000) {
-        lastSondeDraw = now;
-        updateSondeSection();
-        // Stale sonde fix: mark as no-fix after 120 seconds without a frame
-        if (sonde.hasFix && (now - sonde.lastFrame > 120000)) {
-            sonde.hasFix = false;
+    // ── Screen 0 periodic updates ─────────────────────────────────────────────
+    if (currentScreen == 0) {
+        if (now - lastTimeDraw >= 1000) {
+            lastTimeDraw = now;
+            updateTimeSection();
+        }
+        if (now - lastBattPoll >= 30000) {
+            lastBattPoll = now;
+            updateBattSection();
+        }
+        if (now - lastSondeDraw >= 2000) {
+            lastSondeDraw = now;
+            updateSondeSection();
         }
     }
 
-    // ── Battery (every 30 seconds) ───────────────────────────────────────────
-    if (now - lastBattPoll >= 30000) {
-        lastBattPoll = now;
-        updateBattSection();
+    // ── GPS poll (runs regardless of screen) ──────────────────────────────────
+    uint32_t gpsPeriod = sonde.active ? 30000 : 10000;
+    if (state.s7xgDetected && (now - lastGpsPoll >= gpsPeriod)) {
+        lastGpsPoll = now;
+        pollGPS();
+        if (currentScreen == 0) updateGpsSection();
+    }
+
+    // ── Screen 1 status refresh (RSSI / age) ─────────────────────────────────
+    if (currentScreen == 1 && (now - lastSondeDraw >= 2000)) {
+        lastSondeDraw = now;
+        drawFreqScreen(false);
+    }
+
+    // ── Screen 2 sonde data refresh ───────────────────────────────────────────
+    if (currentScreen == 2 && (now - lastSondeDraw >= 2000)) {
+        lastSondeDraw = now;
+        // Stale fix check
+        if (sonde.hasFix && (now - sonde.lastFrame > 120000)) sonde.hasFix = false;
+        drawSondeScreen(false);
+    }
+
+    // ── Stale sonde fix on screen 0 ───────────────────────────────────────────
+    if (currentScreen == 0 && sonde.hasFix && (now - sonde.lastFrame > 120000)) {
+        sonde.hasFix = false;
     }
 
     // ── Periodic serial status dump (every 60 seconds) ───────────────────────
