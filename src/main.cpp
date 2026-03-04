@@ -59,12 +59,21 @@ struct SondeState {
     float  distKm      = 0.0f;   // slant distance km
     int16_t rssi       = 0;       // last frame RSSI dBm
     uint32_t lastFrame = 0;       // millis() of last good frame
+
+    // ── Descent rate tracking (ring buffer of 8 alt/time samples) ────────────
+    static const int DR_BUF = 8;
+    float    altBuf[8]     = {0};
+    uint32_t timeBuf[8]    = {0};
+    uint8_t  drIdx         = 0;   // next write position
+    uint8_t  drCount       = 0;   // number of valid samples
+    float    descentRate   = 0.0f;// m/s positive = descending
 } sonde;
 
 // ─── Screen management ──────────────────────────────────────────────────────
 // Screen 0 = main (time/GPS/sonde overview/battery)
 // Screen 1 = FSK control (freq selector + start/stop)
 // Screen 2 = sonde detail (full data + compass)
+// Screen 3 = landing predictor (big distance, altitude, ETA)
 static uint8_t currentScreen = 0;
 static volatile bool btnPressedFlag = false;
 
@@ -445,6 +454,22 @@ static int parseBlock(const uint8_t *buf, int offset, int totalLen) {
                 sonde.alt  = alt;
                 sonde.sats = data[18];
                 sonde.hasFix = (sonde.alt > -1000.0f && sonde.sats > 0);
+                // Update descent rate ring buffer
+                if (sonde.hasFix) {
+                    uint8_t i = sonde.drIdx;
+                    sonde.altBuf[i]  = alt;
+                    sonde.timeBuf[i] = millis();
+                    sonde.drIdx  = (i + 1) % SondeState::DR_BUF;
+                    if (sonde.drCount < SondeState::DR_BUF) sonde.drCount++;
+                    // Compute rate between oldest and newest sample
+                    if (sonde.drCount >= 2) {
+                        uint8_t oldest = (sonde.drIdx) % sonde.drCount; // next-write is oldest
+                        uint8_t newest = (sonde.drIdx + sonde.drCount - 1) % SondeState::DR_BUF;
+                        float dAlt  = sonde.altBuf[oldest] - sonde.altBuf[newest]; // positive = descending
+                        float dtSec = (sonde.timeBuf[newest] - sonde.timeBuf[oldest]) / 1000.0f;
+                        sonde.descentRate = (dtSec > 0.5f) ? dAlt / dtSec : sonde.descentRate;
+                    }
+                }
             }
             break;
         case RS41_BLOCK_PTU:
@@ -1192,8 +1217,153 @@ static void drawSondeScreen(bool full) {
     }
 }
 
+// ─── Screen 3: Landing predictor ─────────────────────────────────────────────
+static void drawLandingScreen(bool full) {
+    if (full) tft->fillScreen(C_BG);
+
+    char buf[64];
+    uint32_t C_ETA    = TFT_YELLOW;
+    uint32_t C_RATE   = TFT_ORANGE;
+    uint32_t C_ALT    = TFT_GREEN;
+    uint32_t C_DIST   = TFT_CYAN;
+
+    // ── Title bar ─────────────────────────────────────────────────────────────
+    if (full) {
+        tft->drawFastHLine(0, 20, 240, C_BORDER);
+    }
+    tft->setTextFont(2);
+    tft->setCursor(4, 3);
+    if (sonde.id[0]) {
+        snprintf(buf, sizeof(buf), "LAND  %s  %ddBm", sonde.id, sonde.rssi);
+    } else {
+        snprintf(buf, sizeof(buf), "LANDING PREDICTOR");
+    }
+    tft->setTextColor(C_LABEL, C_BG);
+    tft->print(buf);
+    tft->fillRect(tft->getCursorX(), 3, 240 - tft->getCursorX(), 16, C_BG);
+
+    if (!sonde.hasFix) {
+        tft->setTextFont(2);
+        tft->setTextColor(C_GPS_NO, C_BG);
+        tft->setCursor(20, 110);
+        tft->print(sonde.active ? "Waiting for sonde GPS fix..." : "Start RX on screen 1");
+        return;
+    }
+
+    // ── Distance (huge font 7 = 7-segment style, digits+dot only) ────────────
+    // font 7 glyphs are 48 px tall; we print the number, then unit in font 4
+    int y = 28;
+
+    // Distance label
+    tft->setTextFont(1);
+    tft->setTextColor(C_LABEL, C_BG);
+    tft->setCursor(4, y); tft->print("DISTANCE"); y += 11;
+
+    // Choose precision
+    char distNum[16];
+    if (sonde.distKm >= 100.0f)
+        snprintf(distNum, sizeof(distNum), "%.0f", sonde.distKm);
+    else if (sonde.distKm >= 10.0f)
+        snprintf(distNum, sizeof(distNum), "%.1f", sonde.distKm);
+    else
+        snprintf(distNum, sizeof(distNum), "%.2f", sonde.distKm);
+
+    tft->setTextFont(7);  // huge 7-segment font (digits + '.')
+    tft->setTextColor(C_DIST, C_BG);
+    int16_t numW = tft->textWidth(distNum, 7);
+    tft->setCursor(4, y);
+    tft->print(distNum);
+    // Erase old digits to the right (width may shrink)
+    tft->fillRect(4 + numW, y, 240 - 4 - numW, 48, C_BG);
+
+    // Unit next to number in font 4
+    tft->setTextFont(4);
+    tft->setTextColor(C_DIST, C_BG);
+    tft->setCursor(4 + numW + 4, y + 20);
+    tft->print("km");
+    y += 52;
+
+    tft->drawFastHLine(0, y, 240, C_BORDER); y += 4;
+
+    // ── Altitude ─────────────────────────────────────────────────────────────
+    tft->setTextFont(1);
+    tft->setTextColor(C_LABEL, C_BG);
+    tft->setCursor(4, y); tft->print("ALTITUDE"); y += 11;
+
+    tft->setTextFont(6);  // font 6 = 48px, full charset
+    tft->setTextColor(C_ALT, C_BG);
+    snprintf(buf, sizeof(buf), "%.0f m", sonde.alt);
+    tft->setCursor(4, y);
+    tft->print(buf);
+    tft->fillRect(4 + tft->textWidth(buf, 6), y, 240 - 4 - tft->textWidth(buf, 6), 48, C_BG);
+    y += 52;
+
+    tft->drawFastHLine(0, y, 240, C_BORDER); y += 4;
+
+    // ── Descent rate & ETA ───────────────────────────────────────────────────
+    // Terrain altitude: use 0 (GPS library doesn't expose watch altitude).
+    // A future improvement could read it from an external NMEA source.
+    const float terrainAlt = 0.0f;
+
+    tft->setTextFont(2);
+    if (sonde.descentRate > 0.1f) {
+        snprintf(buf, sizeof(buf), "Descent: %.1f m/s", sonde.descentRate);
+        tft->setTextColor(C_RATE, C_BG);
+        tft->setCursor(4, y); tft->print(buf);
+        tft->fillRect(4 + tft->textWidth(buf, 2), y, 240, 16, C_BG);
+        y += 18;
+
+        float aboveGround = sonde.alt - terrainAlt;
+        if (aboveGround > 0.0f) {
+            float etaSec = aboveGround / sonde.descentRate;
+            int   etaMin = (int)(etaSec / 60.0f);
+            int   etaSc  = (int)(etaSec) % 60;
+            tft->setTextFont(4);
+            tft->setTextColor(C_ETA, C_BG);
+            if (etaMin < 60) {
+                snprintf(buf, sizeof(buf), "ETA %d:%02d", etaMin, etaSc);
+            } else {
+                snprintf(buf, sizeof(buf), "ETA >1h");
+            }
+            tft->setCursor(4, y);
+            tft->print(buf);
+            tft->fillRect(4 + tft->textWidth(buf, 4), y, 240, 28, C_BG);
+            y += 30;
+        }
+    } else if (sonde.descentRate <= -0.1f) {
+        // Ascending
+        snprintf(buf, sizeof(buf), "Climbing: %.1f m/s", -sonde.descentRate);
+        tft->setTextColor(C_GPS_OK, C_BG);
+        tft->setCursor(4, y); tft->print(buf);
+        tft->fillRect(4 + tft->textWidth(buf, 2), y, 240, 16, C_BG);
+        y += 18;
+        snprintf(buf, sizeof(buf), "ETA: still ascending");
+        tft->setTextColor(C_LABEL, C_BG);
+        tft->setCursor(4, y); tft->print(buf);
+        tft->fillRect(4 + tft->textWidth(buf, 2), y, 240, 16, C_BG);
+        y += 18;
+    } else {
+        // Too few samples yet
+        snprintf(buf, sizeof(buf), "Descent: measuring...");
+        tft->setTextColor(C_LABEL, C_BG);
+        tft->setCursor(4, y); tft->print(buf);
+        tft->fillRect(4 + tft->textWidth(buf, 2), y, 240, 16, C_BG);
+        y += 18;
+    }
+
+    // ── Sonde sats + age footer ───────────────────────────────────────────────
+    if (y < 230) {
+        uint32_t ageSec = (millis() - sonde.lastFrame) / 1000;
+        snprintf(buf, sizeof(buf), "Sats:%d  Age:%lus", sonde.sats, (unsigned long)ageSec);
+        tft->setTextFont(1);
+        tft->setTextColor(C_LABEL, C_BG);
+        tft->setCursor(4, 230);
+        tft->print(buf);
+        tft->fillRect(4 + tft->textWidth(buf, 1), 230, 240, 10, C_BG);
+    }
+}
+
 // ─── Screen switcher ─────────────────────────────────────────────────────────
-// forward-declared since drawStaticLayout etc. are defined above
 static void switchScreen(uint8_t screen) {
     currentScreen = screen;
     switch (screen) {
@@ -1209,6 +1379,9 @@ static void switchScreen(uint8_t screen) {
             break;
         case 2:
             drawSondeScreen(true);
+            break;
+        case 3:
+            drawLandingScreen(true);
             break;
     }
     Serial.printf("[UI] Screen %d\n", screen);
@@ -1298,7 +1471,7 @@ void loop() {
         btnPressedFlag = false;
         watch->power->readIRQ();
         if (watch->power->isPEKShortPressIRQ()) {
-            switchScreen((currentScreen + 1) % 3);
+            switchScreen((currentScreen + 1) % 4);
         }
         watch->power->clearIRQ();
     }
@@ -1348,6 +1521,13 @@ void loop() {
         // Stale fix check
         if (sonde.hasFix && (now - sonde.lastFrame > 120000)) sonde.hasFix = false;
         drawSondeScreen(false);
+    }
+
+    // ── Screen 3 landing predictor refresh ────────────────────────────────────
+    if (currentScreen == 3 && (now - lastSondeDraw >= 2000)) {
+        lastSondeDraw = now;
+        if (sonde.hasFix && (now - sonde.lastFrame > 120000)) sonde.hasFix = false;
+        drawLandingScreen(false);
     }
 
     // ── Stale sonde fix on screen 0 ───────────────────────────────────────────
